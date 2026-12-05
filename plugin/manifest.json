@@ -1,0 +1,219 @@
+{
+  "id": "ets2_dglab",
+  "name": "欧卡2 x DG-LAB",
+  "version": "0.1.0",
+  "sdk": "1",
+  "author": "ets2-dglab",
+  "description": "把《Euro Truck Simulator 2》遥测接进郊狼：碰撞/翻车/超速/罚款/货损触发瞬时电击（方案A），五个部件磨损与货损驱动持续强度（方案D）。",
+  "entry": "main.py",
+  "capabilities": {
+    "startup_check": true
+  },
+  "config_schema": [
+    {
+      "section": "基础",
+      "fields": [
+        {
+          "key": "channel",
+          "type": "channel",
+          "label": "输出通道",
+          "default": "both",
+          "description": "A / B / 双通道。与 CS2 插件一致。"
+        },
+        {
+          "key": "tone",
+          "type": "select",
+          "label": "手感档位",
+          "default": "conservative",
+          "options": [
+            { "value": "conservative", "label": "少电但准（推荐）" },
+            { "value": "always_on", "label": "一直有感觉" }
+          ],
+          "description": "conservative：常驻 0%，只有明确事件才电。always_on：常驻 8% 背景 + 损伤权重拉满。"
+        },
+        {
+          "key": "idle_strength",
+          "type": "percent",
+          "label": "常驻强度",
+          "default": 0,
+          "description": "不在任务/暂停/菜单时不出电。always_on 下会被抬到至少 8%。"
+        },
+        {
+          "key": "require_on_job",
+          "type": "bool",
+          "label": "只在任务中生效",
+          "default": true,
+          "description": "关掉后自由漫游也会电，不建议。"
+        }
+      ]
+    },
+    {
+      "section": "方案A 事故与危险",
+      "fields": [
+        {
+          "key": "a_enabled",
+          "type": "bool",
+          "label": "启用方案A",
+          "default": true
+        },
+        {
+          "key": "crash_threshold",
+          "type": "number",
+          "label": "碰撞判定阈值",
+          "default": 8.0,
+          "min": 3.0,
+          "max": 30.0,
+          "step": 0.5,
+          "description": "纵向冲击加速度，单位 m/s²。越小越容易判定为碰撞。"
+        },
+        {
+          "key": "crash_max_delta",
+          "type": "percent",
+          "label": "最猛碰撞强度",
+          "default": 35,
+          "description": "撞得越猛越接近这个值，永远不会超过它。"
+        },
+        {
+          "key": "lateral_threshold",
+          "type": "number",
+          "label": "翻车判定阈值",
+          "default": 5.0,
+          "min": 2.0,
+          "max": 20.0,
+          "step": 0.5,
+          "description": "横向冲击加速度 m/s²，配合「着地轮 ≤ 4」才判定翻车。"
+        },
+        {
+          "key": "overspeed_ratio",
+          "type": "number",
+          "label": "超速倍数",
+          "default": 1.15,
+          "min": 1.02,
+          "max": 2.0,
+          "step": 0.01,
+          "description": "超过限速的这个倍数才算超速，默认 1.15 = 超 15%。"
+        },
+        {
+          "key": "overspeed_hold_s",
+          "type": "duration",
+          "label": "超速持续时间",
+          "default": 2.0,
+          "description": "超速持续这么久才触发电击，防抖。"
+        },
+        {
+          "key": "fine_delta_small",
+          "type": "percent",
+          "label": "小额罚款强度",
+          "default": 15
+        },
+        {
+          "key": "fine_delta_large",
+          "type": "percent",
+          "label": "大额罚款强度",
+          "default": 45
+        },
+        {
+          "key": "fine_amount_scale",
+          "type": "number",
+          "label": "罚款满档金额",
+          "default": 2000,
+          "min": 100,
+          "max": 100000,
+          "step": 100,
+          "description": "罚款达到这个金额就取「大额罚款强度」。"
+        },
+        {
+          "key": "cargo_damage_scale",
+          "type": "percent",
+          "label": "货损最大强度",
+          "default": 25,
+          "description": "每 1% 货损 → +1%，封顶这个值。"
+        }
+      ]
+    },
+    {
+      "section": "方案D 拟真损伤",
+      "fields": [
+        {
+          "key": "d_enabled",
+          "type": "bool",
+          "label": "启用方案D",
+          "default": true,
+          "description": "五个部件磨损 + 货损 → 持续强度。"
+        },
+        {
+          "key": "damage_weight",
+          "type": "number",
+          "label": "损伤权重",
+          "default": 0.6,
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.05,
+          "description": "0 = 不算损伤，1 = 满权重。always_on 档位强制为 1。"
+        },
+        {
+          "key": "damage_speed_floor",
+          "type": "number",
+          "label": "静止衰减系数",
+          "default": 0.3,
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.05,
+          "description": "停车时损伤强度衰减到这个比例，开起来再恢复。"
+        }
+      ]
+    },
+    {
+      "section": "波形",
+      "fields": [
+        {
+          "key": "preset_impact",
+          "type": "preset",
+          "label": "冲击波形",
+          "default": "",
+          "description": "碰撞/翻车/超速/罚款用。列表由 DGHub 自动填。"
+        },
+        {
+          "key": "preset_sustained",
+          "type": "preset",
+          "label": "持续波形",
+          "default": "",
+          "description": "货损类用。"
+        },
+        {
+          "key": "preset_soft",
+          "type": "preset",
+          "label": "轻柔波形",
+          "default": "",
+          "description": "余震/尾包用。"
+        }
+      ]
+    },
+    {
+      "section": "安全",
+      "fields": [
+        {
+          "key": "max_delta_pct",
+          "type": "percent",
+          "label": "单次最大增量",
+          "default": 40,
+          "description": "任何一次电击都不会超过这个增量。硬上限。"
+        },
+        {
+          "key": "min_interval_s",
+          "type": "duration",
+          "label": "最短触发间隔",
+          "default": 0.8,
+          "description": "两次电击之间至少隔这么久，防止连续刷。"
+        },
+        {
+          "key": "base_throttle_s",
+          "type": "duration",
+          "label": "持续强度刷新间隔",
+          "default": 2.0,
+          "description": "方案D 的持续强度最快多久更新一次。"
+        }
+      ]
+    }
+  ]
+}
