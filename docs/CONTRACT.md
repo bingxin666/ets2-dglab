@@ -170,7 +170,11 @@ DLL 已 vendor 到 `vendor/scs-telemetry.dll`（45056 字节，导出 `scs_telem
 ```
 
 **`extra=forbid` 只作用于消息顶层字段，不作用于 `status.fields` 内部。**
-`fields` 是自由 key/value map（≤32KB），主程序会自行宽松清洗。其中：
+`fields` 是自由 key/value map，主程序会自行宽松清洗。其中：
+
+> 长度上限：**未实测**。插件侧不依赖任何具体上限，各字段一律自行截断收敛
+> （见 `plugin/main.py` 的 `_clip()`）。不要把下面某个实现里出现的数字
+> 当成协议保证 —— 它们只是本仓库的保守取值。
 
 - `display_status`（string）：驱动桌面悬浮窗状态卡片
 - `startup_check`（嵌套结构）：驱动「启动检查」面板，形状：
@@ -196,7 +200,8 @@ DLL 已 vendor 到 `vendor/scs-telemetry.dll`（45056 字节，导出 `scs_telem
 - `event.strength_pct` 可以传 `null`；`event.event_id` 也可 `null`
 - `set_strength.pct` 必须是整数语义（`50` 或 `50.0` 可以，`50.5` 拒绝）
 
-**`send()` 在 `hello_ack accepted=true` 之前对所有业务 op 返回 False**（`pong` 例外）。
+**`send()` 在 `hello_ack accepted=true` 之前对所有业务 op 返回 False。**
+`pong` 是唯一例外，且边界更细：**只要 TCP/WS 已连上就允许发**，不要求 `accepted` —— 因为握手阶段就可能先收到服务端 `ping`。
 `hello` 不能经 `send()` 发 —— 握手由 `connect()` 独占，外部再塞第二帧 hello 会被主程序断连。
 
 ### 3.2 服务端 → 客户端
