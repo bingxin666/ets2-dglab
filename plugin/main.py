@@ -50,6 +50,47 @@ TICK_INTERVAL_S = 0.05
 #: 遥测连续这么久读不到，就在面板上标红
 STALE_TELEMETRY_S = 3.0
 
+#: startup_check 里合法的 state 值
+_VALID_STATES = {"idle", "pending", "ok", "warn", "fail"}
+
+#: 单条字符串字段的安全上限（DGHub 侧真实限制未实测，留足余量）
+_MAX_TEXT = 200
+
+
+def _clip(text: object, limit: int = _MAX_TEXT) -> str:
+    """把任意值转成有界字符串。面板字段一律走这里，避免超长把整条 status 拖死。"""
+    s = "" if text is None else str(text)
+    return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def _build_startup_check(display: str, steps: list[dict]) -> dict:
+    """构造**必然合法**的 startup_check。
+
+    客户端护栏对畸形的 startup_check 会整条拒绝（宁可报错也不半发）。
+    对一个安全相关的插件来说，那意味着状态面板永久空白 —— 危险。
+    所以这里先自己收紧：非法 state 降级成 idle，缺字段补默认，超长截断。
+    宁可显示得不精确，也不能让用户失去可观测性。
+    """
+    clean: list[dict] = []
+    for step in steps:
+        key = _clip(step.get("key") or "step")
+        title = _clip(step.get("title") or key, 60)
+        state = step.get("state")
+        if state not in _VALID_STATES:
+            state = "idle"
+        item = {
+            "key": key,
+            "title": title,
+            "state": state,
+            "detail": _clip(step.get("detail") or "", 160),
+        }
+        hint = step.get("hint")
+        if hint:
+            item["hint"] = _clip(hint, 160)
+        clean.append(item)
+
+    return {"title": _clip(display or "欧卡2 联机自检", 60), "steps": clean}
+
 
 def load_manifest() -> dict:
     with open(MANIFEST_PATH, encoding="utf-8") as fh:
@@ -88,10 +129,18 @@ class Plugin:
 
     def run(self) -> int:
         if self.reader is not None:
-            self.reader.open()
+            try:
+                self.reader.open()
+            except Exception as exc:
+                self.log("warning", f"遥测打开失败（继续运行，会在面板报错）：{exc}")
 
         if self.client is not None and not self.dry_run:
-            if not self.client.connect():
+            try:
+                ok = self.client.connect()
+            except Exception as exc:
+                self.log("error", f"DGHub 连接异常：{exc}")
+                return 2
+            if not ok:
                 self.log("error", "DGHub 握手失败，插件将退出")
                 return 2
             self.log("info", f"已接入 DGHub（{self.engine.describe()}）")
@@ -255,27 +304,24 @@ class Plugin:
         ]
 
         fields = {
-            "display_status": display,
-            "startup_check": {
-                "title": "欧卡2 联机自检",
-                "steps": steps,
-            },
-            "frames": self._frames,
-            "sent": self._sent,
+            "display_status": _clip(display, 60),
+            "startup_check": _build_startup_check(display, steps),
+            "frames": int(self._frames),
+            "sent": int(self._sent),
             "speed_kmh": round(float(getattr(snap, "speed_kmh", 0.0) or 0.0), 1) if snap else 0.0,
-            "on_job": on_job,
-            "engine": self.engine.describe(),
-            "last": self.engine.last_reason,
-            "recent": list(self._recent),
+            "on_job": bool(on_job),
+            "engine": _clip(self.engine.describe(), 120),
+            "last": _clip(self.engine.last_reason or "", 40),
+            "recent": [_clip(x, 24) for x in self._recent[-5:]],
         }
         self.client.send({"op": "status", "fields": fields})
 
     # -- 日志 -------------------------------------------------------------
     def log(self, level: str, message: str) -> None:
+        """优先转发到 DGHub 日志面板；未连上时退回 stderr，绝不吞掉错误。"""
+        print(f"[{level}] {message}", file=sys.stderr, flush=True)
         if self.client is not None and not self.dry_run:
             self.client.send({"op": "log", "level": level, "message": message})
-        else:
-            print(f"[{level}] {message}", file=sys.stderr, flush=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
