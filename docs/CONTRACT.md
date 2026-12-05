@@ -355,3 +355,29 @@ class DGHubClient:
 4. 急停：`stop` 消息 / 游戏退出 / 遥控失联 → 立刻 `adjust_strength` 回 0 并 `set_strength 0`
 5. 单次电击有最短间隔（`min_interval_s`，默认 0.8s），防抖
 6. 无 `on_job` 时降级：只允许 ≤ idle_strength 的维护性脉冲
+
+---
+
+## 6. 已确认的产品决策
+
+| 项 | 决定 |
+|---|---|
+| 方案 | **A 事故与危险为主**（惩罚型，事件驱动）+ **D 拟真损伤为辅**（磨损连续强度） |
+| 手感档位 | 两套都做，DGHub 面板 `tone` 下拉切换：`conservative`（少电但准）/ `always_on`（一直有感觉） |
+| 通道 | **不硬编码**，走 `config.channel`（`a`/`b`/`both`），与 CS2 插件一致 |
+| 波形 | 不硬编码名字，走 `config_schema` 的 `preset` 类型，由 DGHub 前端自动填真实预设名 |
+| 常驻强度 | `idle_strength` 默认 0；`require_on_job` 默认 true（不在任务→不出电） |
+
+### 6.1 强度模型决定（重要，实现时照此）
+
+**只用 `trigger`，不用 `set_strength`。**
+
+- **持续强度**（D 磨损基线 / always_on 背景）= `trigger` + `strength_mode="permanent"` 驱动 baseline。
+  节流：变更 ≥ `base_step_min`（默认 1%）且距上次 ≥ `base_throttle_s`（默认 2s）才发，避免配置写盘刷屏。
+- **瞬时电击**（A 的事故/罚款/货损）= `trigger` + `strength_mode="rollback"`，`delta_pct` 相对 baseline。
+- 因为 permanent 已经把 baseline 抬到「当前持续强度」，rollback 的 `delta_pct` 语义正好是
+  「在持续强度之上再加多少」——两者天然叠加，无需 `set_strength`，也不会互相打架。
+
+### 6.2 config_schema 最终字段表
+
+见 `plugin/manifest.json`，分组：基础 / 方案A 事故 / 方案D 损伤 / 波形 / 安全。
