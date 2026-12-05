@@ -169,8 +169,35 @@ DLL 已 vendor 到 `vendor/scs-telemetry.dll`（45056 字节，导出 `scs_telem
 {"op":"set_config","key":"...","value":...}
 ```
 
-字段约束：`action` ∈ both/strength/waveform；`delta_pct` -100..100；`strength_mode` ∈ rollback/permanent；
-`duration_s` 0..300；`channel` ∈ a/b/both；`level` ∈ debug/info/warning/error。
+**`extra=forbid` 只作用于消息顶层字段，不作用于 `status.fields` 内部。**
+`fields` 是自由 key/value map（≤32KB），主程序会自行宽松清洗。其中：
+
+- `display_status`（string）：驱动桌面悬浮窗状态卡片
+- `startup_check`（嵌套结构）：驱动「启动检查」面板，形状：
+
+```jsonc
+{"startup_check":{
+  "title":"欧卡2 联机自检",
+  "steps":[{"key":"plugin","title":"插件进程","state":"ok",
+            "detail":"已接入 DGHub","hint":"可选建议"}]
+}}
+```
+`state` ∈ `idle` / `pending` / `ok` / `warn` / `fail`。
+主程序只保留 `title/updated_at/steps[].key/title/state/detail/hint`，非法 state 降级，超长截断。
+**设备连接由前端统一追加，插件不要重复上报。**
+
+其余键（`frames` / `sent` / `speed_kmh` / `on_job` / `recent` …）纯展示，随便加。
+
+字段约束：`action` ∈ both/strength/waveform（**必填**）；`delta_pct` -100..100；`strength_mode` ∈ rollback/permanent；
+`duration_s` 0..300（**`0.0` 合法**，方案D 的 permanent 就用它）；`channel` ∈ a/b/both；`level` ∈ debug/info/warning/error。
+
+三处易踩的放宽：
+- `trigger.preset` 在 `action="strength"` 时**可省**（`action` 含 waveform 才必填）
+- `event.strength_pct` 可以传 `null`；`event.event_id` 也可 `null`
+- `set_strength.pct` 必须是整数语义（`50` 或 `50.0` 可以，`50.5` 拒绝）
+
+**`send()` 在 `hello_ack accepted=true` 之前对所有业务 op 返回 False**（`pong` 例外）。
+`hello` 不能经 `send()` 发 —— 握手由 `connect()` 独占，外部再塞第二帧 hello 会被主程序断连。
 
 ### 3.2 服务端 → 客户端
 
@@ -330,6 +357,8 @@ class DGHubClient:
     def run_forever(self, on_message, on_tick, tick_interval=1/20) -> None
         # 阻塞主循环：维护连接、自动重连、处理 ping->pong、
         # 每次 poll 到消息回调 on_message(msg)，每 tick 调 on_tick(client)
+        # 退出条件：close() 被调用，或收到服务端 stop。
+        # 退出时自行 close()，不泄漏线程；从任意线程调 close() 都安全。
     @property
     def connected(self) -> bool
 ```
