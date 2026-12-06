@@ -210,21 +210,21 @@
           "key": "abs_speed_slow_kmh",
           "type": "number",
           "label": "速度阈值（开始）",
-          "default": 100.0,
+          "default": 90.0,
           "min": 20.0,
           "max": 250.0,
           "step": 5.0,
-          "description": "超过这个车速开始电。"
+          "description": "超过这个车速开始电。默认 90 km/h —— 超过就电，你可以按自己习惯改。"
         },
         {
           "key": "abs_speed_fast_kmh",
           "type": "number",
           "label": "速度阈值（满档）",
-          "default": 140.0,
+          "default": 130.0,
           "min": 20.0,
           "max": 250.0,
           "step": 5.0,
-          "description": "到这个车速达到最大强度，中间线性过渡。"
+          "description": "到这个车速达到最大强度，中间线性过渡。默认 130 km/h。"
         },
         {
           "key": "abs_speed_min_pct",

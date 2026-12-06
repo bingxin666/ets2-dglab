@@ -83,8 +83,8 @@ class Settings:
     a_overspeed: bool = True
     # 绝对速度阈值 —— 不依赖 speedLimit，靠纯车速判定。
     a_abs_speed: bool = True
-    abs_speed_slow_kmh: float = 100.0     # 超过这个速度开始
-    abs_speed_fast_kmh: float = 140.0     # 到这里达到满档
+    abs_speed_slow_kmh: float = 90.0      # 超过这个速度开始（用户要求 90）
+    abs_speed_fast_kmh: float = 130.0     # 到这里达到满档
     abs_speed_min_pct: float = 10.0       # 刚超过 slow 时的强度
     abs_speed_max_pct: float = 30.0       # 到达 fast 时的强度
     a_fined: bool = True

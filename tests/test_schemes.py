@@ -565,11 +565,12 @@ class TestPerSignalTogglesA:
 
     def test_overspeed_off(self):
         fast = FakeSnapshot(speed_kmh=100.0, speed_limit_kmh=80.0)
-        on = _engine(a_overspeed=True)
+        # 只关「相对超速」：100 km/h 仍会触发「绝对速度阈值」，所以两者都关
+        on = _engine(a_overspeed=True, a_abs_speed=False)
         on.on_snapshot(fast, now=1.0)
         assert on.on_snapshot(fast, now=13.0)
 
-        off = _engine(a_overspeed=False)
+        off = _engine(a_overspeed=False, a_abs_speed=False)
         off.on_snapshot(fast, now=1.0)
         assert off.on_snapshot(fast, now=13.0) == []
 
