@@ -328,6 +328,169 @@ class TestThrottle:
 
 
 # --------------------------------------------------------------------------
+# 每信号独立开关（用户要求：方案合并成一个 Tab，每个遥测都能单独关）
+# --------------------------------------------------------------------------
+class TestPerSignalTogglesA:
+    """方案 A 的每个信号都能单独关掉，且不误伤别的信号。"""
+
+    #: 开关 key -> (能触发它的快照, 关闭后应无 rollback)
+    CASES = {
+        "a_crash": FakeSnapshot(accel_long=20.0),
+        "a_rollover": FakeSnapshot(accel_lat=20.0, wheels_on_ground=0),
+        "a_airborne": FakeSnapshot(wheels_on_ground=2, speed_kmh=60.0),
+        "a_fined": FakeSnapshot(fined=True, fine_amount=3000),
+        "a_cargo_damage": FakeSnapshot(cargo_damage=0.3),
+        "a_job_cancelled": FakeSnapshot(job_cancelled=True),
+    }
+
+    @pytest.mark.parametrize("flag", sorted(CASES))
+    def test_signal_off_stops_that_signal(self, flag):
+        snap = self.CASES[flag]
+        # 基线帧（用于边沿检测的 prev）
+        base = FakeSnapshot(fined=False, job_cancelled=False, cargo_damage=0.0)
+
+        on = _engine(**{flag: True})
+        on.on_snapshot(base, now=1.0)
+        assert on.on_snapshot(snap, now=10.0), f"{flag}=True 时应触发"
+
+        off = _engine(**{flag: False})
+        off.on_snapshot(base, now=1.0)
+        assert not [c for c in off.on_snapshot(snap, now=10.0)
+                    if c.payload.get("strength_mode") == "rollback"], \
+            f"{flag}=False 时不该触发"
+
+    def test_overspeed_off(self):
+        fast = FakeSnapshot(speed_kmh=100.0, speed_limit_kmh=80.0)
+        on = _engine(a_overspeed=True)
+        on.on_snapshot(fast, now=1.0)
+        assert on.on_snapshot(fast, now=13.0)
+
+        off = _engine(a_overspeed=False)
+        off.on_snapshot(fast, now=1.0)
+        assert off.on_snapshot(fast, now=13.0) == []
+
+    def test_disabling_one_signal_does_not_affect_others(self):
+        """关掉碰撞，翻车还得能电。"""
+        e = _engine(a_crash=False)
+        cmds = e.on_snapshot(
+            FakeSnapshot(accel_lat=20.0, wheels_on_ground=0), now=10.0)
+        assert cmds and cmds[0].payload["label"] == "翻车"
+
+    def test_master_switch_overrides_all(self):
+        """A 总开关关掉后，不应产生任何瞬时电击（D 的基线推送不算）。"""
+        for flag in ("a_crash", "a_rollover", "a_airborne",
+                     "a_fined", "a_cargo_damage", "a_job_cancelled"):
+            e = _engine(a_enabled=False)
+            cmds = e.on_snapshot(self.CASES[flag], now=10.0)
+            assert not [c for c in cmds
+                        if c.payload.get("strength_mode") == "rollback"], flag
+
+    def test_master_switch_off_still_allows_baseline_retreat(self):
+        """关掉 A 不该影响 D 的安全回收。"""
+        e = _engine(a_enabled=False, d_enabled=False)
+        assert e.on_snapshot(FakeSnapshot(ok=False), now=1.0) == []
+
+
+class TestPerSignalTogglesD:
+    """方案 D 的每个信号都能单独关，关掉后该信号不再贡献强度。"""
+
+    def _target(self, **flags) -> int:
+        """跑两帧拿 baseline 目标值（用满权重方便比较）。"""
+        e = _engine(damage_weight=1.0, **flags)
+        snap = FakeSnapshot(wear_engine=1.0, wear_transmission=1.0,
+                            wear_chassis=1.0, wear_wheels=1.0,
+                            trailer_cargo_damage=1.0, cargo_damage=1.0,
+                            speed_kmh=120.0)
+        e.on_snapshot(snap, now=0.0)
+        for c in e.on_snapshot(snap, now=10.0):
+            if c.payload.get("strength_mode") == "permanent":
+                return c.payload["delta_pct"]
+        return 0
+
+    def test_all_on_gives_max(self):
+        assert self._target() > 0
+
+    def test_each_wear_flag_off_lowers_target(self):
+        full = self._target()
+        for flag in ("d_engine", "d_transmission", "d_chassis", "d_wheels", "d_cargo"):
+            assert self._target(**{flag: False}) < full, flag
+
+    def test_all_wear_off_gives_zero(self):
+        assert self._target(d_engine=False, d_transmission=False,
+                            d_chassis=False, d_wheels=False, d_cargo=False) == 0
+
+    def test_weight_zero_equals_switched_off(self):
+        """权重全调 0 与关开关等价。
+
+        注意 d_cargo 同时管「本车货损」和「挂车货损」两个权重，
+        所以要把两个都调 0 才等价于关掉它。
+        """
+        both_zero = self._target(w_cargo=0.0, w_trailer_cargo=0.0)
+        switched_off = self._target(d_cargo=False)
+        assert both_zero == switched_off
+
+    def test_aux_signals_toggle(self):
+        def target(**kw):
+            e = _engine(damage_weight=1.0, **kw)
+            snap = FakeSnapshot(brake_temperature=900.0, air_pressure=3.0,
+                                fuel=10.0, fuel_capacity=800.0,
+                                wheels_on_ground=0, speed_kmh=90.0)
+            e.on_snapshot(snap, now=0.0)
+            for c in e.on_snapshot(snap, now=10.0):
+                if c.payload.get("strength_mode") == "permanent":
+                    return c.payload["delta_pct"]
+            return 0
+
+        full = target()
+        assert full > 0
+        for flag in ("d_brake_heat", "d_air_pressure", "d_fuel", "d_wheels_off"):
+            assert target(**{flag: False}) < full, flag
+
+    def test_master_switch_overrides_all(self):
+        e = _engine(d_enabled=False, damage_weight=1.0)
+        worn = FakeSnapshot(wear_engine=1.0, wear_chassis=1.0)
+        e.on_snapshot(worn, now=0.0)
+        assert e.on_snapshot(worn, now=10.0) == []
+
+
+class TestMergedSchema:
+    """方案 A 和 D 合并在同一个 section 里，但字段互相独立。"""
+
+    def test_manifest_has_single_scheme_section(self):
+        import json
+        from pathlib import Path
+        m = json.loads((Path(__file__).resolve().parent.parent
+                        / "plugin" / "manifest.json").read_text(encoding="utf-8"))
+        names = [s["section"] for s in m["config_schema"]]
+        assert names.count("电击方案") == 1
+        # 不能再有独立的 A / D 分页
+        assert not any("方案A" in n or "方案D" in n for n in names), names
+
+    def test_every_toggle_key_is_in_settings(self):
+        import json
+        from pathlib import Path
+        m = json.loads((Path(__file__).resolve().parent.parent
+                        / "plugin" / "manifest.json").read_text(encoding="utf-8"))
+        known = {f.name for f in dataclasses.fields(Settings)}
+        for section in m["config_schema"]:
+            for field in section["fields"]:
+                assert field["key"] in known, f"Settings 不认识 {field['key']}"
+
+    def test_all_a_and_d_toggles_present(self):
+        import json
+        from pathlib import Path
+        m = json.loads((Path(__file__).resolve().parent.parent
+                        / "plugin" / "manifest.json").read_text(encoding="utf-8"))
+        keys = {f["key"] for s in m["config_schema"] for f in s["fields"]}
+        expected = {"a_enabled", "a_crash", "a_crash_after", "a_rollover",
+                    "a_airborne", "a_overspeed", "a_fined", "a_cargo_damage",
+                    "a_job_cancelled", "d_enabled", "d_engine", "d_transmission",
+                    "d_chassis", "d_wheels", "d_cargo", "d_brake_heat",
+                    "d_air_pressure", "d_fuel", "d_wheels_off"}
+        assert expected <= keys, expected - keys
+
+
+# --------------------------------------------------------------------------
 # 方案 D
 # --------------------------------------------------------------------------
 class TestSchemeD:

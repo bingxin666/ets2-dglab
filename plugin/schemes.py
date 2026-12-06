@@ -75,8 +75,18 @@ class Settings:
     base_throttle_s: float = 2.0        # baseline 变更最短间隔
     base_step_min: int = 1              # baseline 变更最小步进
 
-    # --- 方案 A ---
-    a_enabled: bool = True
+    # --- 方案 A：每个信号独立开关 ---
+    a_enabled: bool = True              # 方案 A 总开关
+    a_crash: bool = True
+    a_crash_after: bool = True
+    a_rollover: bool = True
+    a_airborne: bool = True
+    a_overspeed: bool = True
+    a_fined: bool = True
+    a_cargo_damage: bool = True
+    a_job_cancelled: bool = True
+
+    # --- 方案 A：参数 ---
     crash_threshold: float = 8.0        # m/s^2，纵向冲击
     crash_max_delta: int = 35
     lateral_threshold: float = 5.0      # m/s^2，横向冲击（翻车判据）
@@ -87,10 +97,33 @@ class Settings:
     fine_amount_scale: int = 2000       # 罚款金额到这个数就取满档
     cargo_damage_scale: int = 25        # 每 1% 货损 -> +1%，封顶该值
 
-    # --- 方案 D ---
-    d_enabled: bool = True
+    # --- 方案 D：每个信号独立开关 ---
+    d_enabled: bool = True              # 方案 D 总开关
+    d_engine: bool = True
+    d_transmission: bool = True
+    d_chassis: bool = True
+    d_wheels: bool = True
+    d_cargo: bool = True
+    d_brake_heat: bool = True
+    d_air_pressure: bool = True
+    d_fuel: bool = True
+    d_wheels_off: bool = True
+
+    # --- 方案 D：参数 ---
     damage_weight: float = 0.6          # conservative 用 0.6，always_on 用 1.0
     damage_speed_floor: float = 0.3     # 静止时损伤强度衰减到 30%
+
+    # --- 方案 D：各信号权重（0 = 关，等价于该信号开关关闭）---
+    w_engine: float = 25.0
+    w_transmission: float = 15.0
+    w_chassis: float = 10.0
+    w_wheels: float = 12.0
+    w_cargo: float = 15.0
+    w_trailer_cargo: float = 20.0
+    w_brake_heat: float = 9.0
+    w_air_pressure: float = 8.0
+    w_fuel: float = 5.0
+    w_wheels_off: float = 20.0
 
     # --- 波形 ---
     preset_impact: str = ""
@@ -127,6 +160,10 @@ class Settings:
         s.base_step_min = _clamp(s.base_step_min, 1, 50)
         s.overspeed_tolerance_kmh = _clamp(s.overspeed_tolerance_kmh, 0.0, 20.0)
         s.damage_weight = _clamp(s.damage_weight, 0.0, 1.0)
+        for name in ("w_engine", "w_transmission", "w_chassis", "w_wheels",
+                     "w_cargo", "w_trailer_cargo", "w_brake_heat",
+                     "w_air_pressure", "w_fuel", "w_wheels_off"):
+            setattr(s, name, _clamp(getattr(s, name), 0.0, 100.0))
         if s.tone == "always_on":
             s.damage_weight = 1.0
             s.idle_strength = max(s.idle_strength, 8)
@@ -235,7 +272,7 @@ class SchemeEngine:
 
         # 1) 碰撞：纵向冲击尖峰
         impact = abs(_f(snap, "accel_long"))
-        if impact >= s.crash_threshold:
+        if s.a_crash and impact >= s.crash_threshold:
             # 越猛越强，阈值 -> 小档，2x 阈值 -> 满档
             t = _clamp((impact - s.crash_threshold) / max(s.crash_threshold, 1e-6), 0.0, 1.0)
             delta = 18 + (s.crash_max_delta - 18) * t
@@ -249,7 +286,7 @@ class SchemeEngine:
             out += fired
 
         # 2) 碰撞余震：撞完 3 秒内给一个渐弱尾包
-        elif self._crash_after_until and now < self._crash_after_until:
+        elif s.a_crash_after and self._crash_after_until and now < self._crash_after_until:
             if self._cooldown_ok("crash_after", now, cooldown=2.0):
                 remain = self._crash_after_until - now
                 fade = _clamp(remain / 3.0, 0.0, 1.0)
@@ -261,7 +298,7 @@ class SchemeEngine:
         # 3) 翻车 / 侧倾：横向冲击 + 轮子离地
         lat = abs(_f(snap, "accel_lat"))
         on_ground = _i(snap, "wheels_on_ground")
-        if lat >= s.lateral_threshold and on_ground <= 4:
+        if s.a_rollover and lat >= s.lateral_threshold and on_ground <= 4:
             if self._cooldown_ok("rollover", now):
                 out += self._fire(
                     "rollover", s.max_delta_pct, 2.5, s.preset_impact,
@@ -271,7 +308,7 @@ class SchemeEngine:
 
         # 4) 冲出路面：轮子不着地但速度还不低
         speed_kmh = _f(snap, "speed_kmh")
-        if on_ground < 4 and speed_kmh > 30 and lat < s.lateral_threshold:
+        if s.a_airborne and on_ground < 4 and speed_kmh > 30 and lat < s.lateral_threshold:
             if self._cooldown_ok("airborne", now):
                 out += self._fire(
                     "airborne", 25, 1.2, s.preset_impact,
@@ -286,7 +323,9 @@ class SchemeEngine:
         # 加 0.5 km/h 的容差是防抖：遥测本身有量化噪声，
         # 定速巡航压在限速线上时会在临界值来回跳，否则会连续触发。
         limit = _f(snap, "speed_limit_kmh")
-        if limit > 1.0 and speed_kmh > limit + s.overspeed_tolerance_kmh:
+        if not s.a_overspeed:
+            self._overspeed_since = None
+        elif limit > 1.0 and speed_kmh > limit + s.overspeed_tolerance_kmh:
             if self._overspeed_since is None:
                 self._overspeed_since = now
             held = now - self._overspeed_since
@@ -304,7 +343,8 @@ class SchemeEngine:
             self._overspeed_since = None
 
         # 6) 罚款：按金额映射档位
-        if prev is not None and getattr(snap, "fined", False) and not getattr(prev, "fined", False):
+        if (s.a_fined and prev is not None
+                and getattr(snap, "fined", False) and not getattr(prev, "fined", False)):
             amount = _i(snap, "fine_amount")
             t = _clamp(amount / max(s.fine_amount_scale, 1), 0.0, 1.0)
             delta = s.fine_delta_small + (s.fine_delta_large - s.fine_delta_small) * t
@@ -314,7 +354,7 @@ class SchemeEngine:
             )
 
         # 7) 货损增加：按增量给强度
-        if prev is not None:
+        if s.a_cargo_damage and prev is not None:
             for key, cur, prv, label in (
                 ("cargo_damage", _f(snap, "cargo_damage"), _f(prev, "cargo_damage"), "货损"),
                 ("trailer_damage", _f(snap, "trailer_cargo_damage"),
@@ -329,9 +369,9 @@ class SchemeEngine:
                     )
 
         # 8) 任务取消
-        if prev is not None and getattr(snap, "job_cancelled", False) and not getattr(
-            prev, "job_cancelled", False
-        ):
+        if (s.a_job_cancelled and prev is not None
+                and getattr(snap, "job_cancelled", False)
+                and not getattr(prev, "job_cancelled", False)):
             out += self._fire(
                 "job_cancelled", 40, 3.0, s.preset_impact,
                 label="任务取消", name="任务被取消", now=now,
@@ -341,34 +381,48 @@ class SchemeEngine:
 
     # -- 方案 D：拟真损伤 ------------------------------------------------
     def _scheme_d(self, snap: Any, prev: Any, now: float) -> list[Command]:
-        """把磨损/货损算成一条持续 baseline，节流后再发。"""
+        """把磨损/货损算成一条持续 baseline，节流后再发。
+
+        信号总开关 ``d_enabled`` 关掉时，直接回落到 ``idle_strength``
+        （由 ``on_snapshot`` 不给本函数机会调用实现），这里不再重复判断。
+        """
         s = self.settings
 
-        damage = (
-            25.0 * _f(snap, "wear_engine")
-            + 15.0 * _f(snap, "wear_transmission")
-            + 10.0 * _f(snap, "wear_chassis")
-            + 12.0 * _f(snap, "wear_wheels")
-            + 20.0 * _f(snap, "trailer_cargo_damage")
-            + 15.0 * _f(snap, "cargo_damage")
-        )
+        # 每个信号只有在开关打开时按自己的权重累加。
+        # 权重和开关是两条独立途径：关开关 = 该信号完全不参与；
+        # 调权重 = 参与但力度不同。用户从面板上都能改。
+        damage = 0.0
+        if s.d_engine:
+            damage += s.w_engine * _f(snap, "wear_engine")
+        if s.d_transmission:
+            damage += s.w_transmission * _f(snap, "wear_transmission")
+        if s.d_chassis:
+            damage += s.w_chassis * _f(snap, "wear_chassis")
+        if s.d_wheels:
+            damage += s.w_wheels * _f(snap, "wear_wheels")
+        if s.d_cargo:
+            damage += s.w_trailer_cargo * _f(snap, "trailer_cargo_damage")
+            damage += s.w_cargo * _f(snap, "cargo_damage")
 
         # 附加项：刹车过热 / 气压不足 / 缺油 / 轮子不着地
-        brake_t = _f(snap, "brake_temperature")
-        if brake_t > 350:
-            damage += min(9.0, (brake_t - 350) / 50.0 * 3.0)
+        if s.d_brake_heat:
+            brake_t = _f(snap, "brake_temperature")
+            if brake_t > 350:
+                damage += min(s.w_brake_heat, (brake_t - 350) / 50.0 * 3.0)
 
-        air = _f(snap, "air_pressure")
-        if 0.0 < air < 6.5:
-            damage += 8.0
+        if s.d_air_pressure:
+            air = _f(snap, "air_pressure")
+            if 0.0 < air < 6.5:
+                damage += s.w_air_pressure
 
-        fuel = _f(snap, "fuel")
-        cap = _f(snap, "fuel_capacity")
-        if cap > 1.0 and fuel / cap < 0.1:
-            damage += 5.0
+        if s.d_fuel:
+            fuel = _f(snap, "fuel")
+            cap = _f(snap, "fuel_capacity")
+            if cap > 1.0 and fuel / cap < 0.1:
+                damage += s.w_fuel
 
-        if _i(snap, "wheels_on_ground") < 4:
-            damage += 20.0
+        if s.d_wheels_off and _i(snap, "wheels_on_ground") < 4:
+            damage += s.w_wheels_off
 
         # 静止时衰减：慢下来就没必要一直绷着
         speed_kmh = _f(snap, "speed_kmh")

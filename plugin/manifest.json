@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "sdk": "1",
   "author": "ets2-dglab",
-  "description": "把《Euro Truck Simulator 2》遥测接进郊狼：碰撞/翻车/超速/罚款/货损触发瞬时电击（方案A），五个部件磨损与货损驱动持续强度（方案D）。",
+  "description": "把《Euro Truck Simulator 2》遥测接进郊狼。事故与损伤信号合并在一个方案页，每个信号都能单独开关；碰撞/翻车/超速/罚款/货损触发瞬时电击，磨损与货损驱动持续强度。",
   "entry": "main.py",
   "capabilities": {
     "startup_check": true
@@ -26,10 +26,16 @@
           "label": "手感档位",
           "default": "conservative",
           "options": [
-            { "value": "conservative", "label": "少电但准（推荐）" },
-            { "value": "always_on", "label": "一直有感觉" }
+            {
+              "value": "conservative",
+              "label": "少电但准（推荐）"
+            },
+            {
+              "value": "always_on",
+              "label": "一直有感觉"
+            }
           ],
-          "description": "conservative：常驻 0%，只有明确事件才电。always_on：常驻 8% 背景 + 损伤权重拉满。"
+          "description": "conservative：常驻 0%，只有明确事件才电。always_on：常驻 8% + 损伤权重拉满。"
         },
         {
           "key": "idle_strength",
@@ -48,57 +54,174 @@
       ]
     },
     {
-      "section": "方案A 事故与危险",
+      "section": "电击方案",
       "fields": [
         {
           "key": "a_enabled",
           "type": "bool",
-          "label": "启用方案A",
+          "label": "启用事故方案（A）",
+          "default": true,
+          "description": "关掉则完全不响应对事故类事件。"
+        },
+        {
+          "key": "a_crash",
+          "type": "bool",
+          "label": "  └ 碰撞",
+          "default": true,
+          "description": "纵向冲击超过阈值时电一下，撞得越狠越强。"
+        },
+        {
+          "key": "a_crash_after",
+          "type": "bool",
+          "label": "  └ 碰撞余震",
+          "default": true,
+          "description": "撞完 3 秒内给一个渐弱的尾包，模拟车身还在震。"
+        },
+        {
+          "key": "a_rollover",
+          "type": "bool",
+          "label": "  └ 翻车 / 侧倾",
+          "default": true,
+          "description": "横向冲击大且轮子离地时，直接给到单次上限。"
+        },
+        {
+          "key": "a_airborne",
+          "type": "bool",
+          "label": "  └ 冲出路面",
+          "default": true,
+          "description": "轮子不着地但速度还不低时触发。"
+        },
+        {
+          "key": "a_overspeed",
+          "type": "bool",
+          "label": "  └ 超速",
+          "default": true,
+          "description": "超过限速就触发（默认容差 0.5 km/h），持续一段时间才算。"
+        },
+        {
+          "key": "a_fined",
+          "type": "bool",
+          "label": "  └ 罚款",
+          "default": true,
+          "description": "被拍照罚款时按金额映射强度。"
+        },
+        {
+          "key": "a_cargo_damage",
+          "type": "bool",
+          "label": "  └ 货损增加",
+          "default": true,
+          "description": "货物损坏增量越大电得越强，含挂车货损。"
+        },
+        {
+          "key": "a_job_cancelled",
+          "type": "bool",
+          "label": "  └ 任务取消",
+          "default": true,
+          "description": "任务被取消时给一记重的。"
+        },
+        {
+          "key": "d_enabled",
+          "type": "bool",
+          "label": "启用损伤方案（D）",
+          "default": true,
+          "description": "关掉则持续强度恒为「常驻强度」。"
+        },
+        {
+          "key": "d_engine",
+          "type": "bool",
+          "label": "  └ 发动机磨损",
+          "default": true
+        },
+        {
+          "key": "d_transmission",
+          "type": "bool",
+          "label": "  └ 变速箱磨损",
+          "default": true
+        },
+        {
+          "key": "d_chassis",
+          "type": "bool",
+          "label": "  └ 底盘磨损",
+          "default": true
+        },
+        {
+          "key": "d_wheels",
+          "type": "bool",
+          "label": "  └ 轮胎磨损",
+          "default": true
+        },
+        {
+          "key": "d_cargo",
+          "type": "bool",
+          "label": "  └ 货损 / 挂车货损",
+          "default": true
+        },
+        {
+          "key": "d_brake_heat",
+          "type": "bool",
+          "label": "  └ 刹车过热",
+          "default": true
+        },
+        {
+          "key": "d_air_pressure",
+          "type": "bool",
+          "label": "  └ 气压不足",
+          "default": true
+        },
+        {
+          "key": "d_fuel",
+          "type": "bool",
+          "label": "  └ 缺油",
+          "default": true
+        },
+        {
+          "key": "d_wheels_off",
+          "type": "bool",
+          "label": "  └ 轮子离地",
           "default": true
         },
         {
           "key": "crash_threshold",
           "type": "number",
-          "label": "碰撞判定阈值",
+          "label": "碰撞阈值（m/s²）",
           "default": 8.0,
           "min": 3.0,
           "max": 30.0,
           "step": 0.5,
-          "description": "纵向冲击加速度，单位 m/s²。越小越容易判定为碰撞。"
+          "description": "纵向冲击超过它就算碰撞。越小越灵敏。"
         },
         {
           "key": "crash_max_delta",
           "type": "percent",
           "label": "最猛碰撞强度",
-          "default": 35,
-          "description": "撞得越猛越接近这个值，永远不会超过它。"
+          "default": 35
         },
         {
           "key": "lateral_threshold",
           "type": "number",
-          "label": "翻车判定阈值",
+          "label": "翻车阈值（m/s²）",
           "default": 5.0,
           "min": 2.0,
           "max": 20.0,
           "step": 0.5,
-          "description": "横向冲击加速度 m/s²，配合「着地轮 ≤ 4」才判定翻车。"
+          "description": "横向冲击超过它，且着地轮 ≤4，才算翻车。"
         },
         {
           "key": "overspeed_tolerance_kmh",
           "type": "number",
-          "label": "超速容差",
+          "label": "超速容差（km/h）",
           "default": 0.5,
           "min": 0.0,
           "max": 20.0,
           "step": 0.1,
-          "description": "超过限速多少 km/h 才算超速。默认 0.5 防遥测抖动；设 0 就是只要超一点点就触发。"
+          "description": "超限速多少才算超速。0 = 超一点点就触发。"
         },
         {
           "key": "overspeed_hold_s",
           "type": "duration",
-          "label": "超速持续时间",
+          "label": "超速持续时长",
           "default": 2.0,
-          "description": "超速持续这么久才触发电击，防抖。"
+          "description": "超这么久才触发，防抖。"
         },
         {
           "key": "fine_delta_small",
@@ -119,8 +242,7 @@
           "default": 2000,
           "min": 100,
           "max": 100000,
-          "step": 100,
-          "description": "罚款达到这个金额就取「大额罚款强度」。"
+          "step": 100
         },
         {
           "key": "cargo_damage_scale",
@@ -128,28 +250,16 @@
           "label": "货损最大强度",
           "default": 25,
           "description": "每 1% 货损 → +1%，封顶这个值。"
-        }
-      ]
-    },
-    {
-      "section": "方案D 拟真损伤",
-      "fields": [
-        {
-          "key": "d_enabled",
-          "type": "bool",
-          "label": "启用方案D",
-          "default": true,
-          "description": "五个部件磨损 + 货损 → 持续强度。"
         },
         {
           "key": "damage_weight",
           "type": "number",
-          "label": "损伤权重",
+          "label": "损伤总权重",
           "default": 0.6,
           "min": 0.0,
           "max": 1.0,
           "step": 0.05,
-          "description": "0 = 不算损伤，1 = 满权重。always_on 档位强制为 1。"
+          "description": "0 = 不算损伤，1 = 满权重。always_on 强制 1。"
         },
         {
           "key": "damage_speed_floor",
@@ -159,7 +269,107 @@
           "min": 0.0,
           "max": 1.0,
           "step": 0.05,
-          "description": "停车时损伤强度衰减到这个比例，开起来再恢复。"
+          "description": "停车时损伤强度衰减到这个比例。"
+        },
+        {
+          "key": "w_engine",
+          "type": "number",
+          "label": "  └ 发动机权重",
+          "default": 25.0,
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "description": "发动机磨损 的贡献。0 = 等同于关掉该信号。"
+        },
+        {
+          "key": "w_transmission",
+          "type": "number",
+          "label": "  └ 变速箱权重",
+          "default": 15.0,
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "description": "变速箱磨损 的贡献。0 = 等同于关掉该信号。"
+        },
+        {
+          "key": "w_chassis",
+          "type": "number",
+          "label": "  └ 底盘权重",
+          "default": 10.0,
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "description": "底盘磨损 的贡献。0 = 等同于关掉该信号。"
+        },
+        {
+          "key": "w_wheels",
+          "type": "number",
+          "label": "  └ 轮胎权重",
+          "default": 12.0,
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "description": "轮胎磨损 的贡献。0 = 等同于关掉该信号。"
+        },
+        {
+          "key": "w_cargo",
+          "type": "number",
+          "label": "  └ 本车货损权重",
+          "default": 15.0,
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "description": "货损 / 挂车货损 的贡献。0 = 等同于关掉该信号。"
+        },
+        {
+          "key": "w_trailer_cargo",
+          "type": "number",
+          "label": "  └ 挂车货损权重",
+          "default": 20.0,
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "description": "货损 / 挂车货损 的贡献。0 = 等同于关掉该信号。"
+        },
+        {
+          "key": "w_brake_heat",
+          "type": "number",
+          "label": "  └ 刹车过热权重",
+          "default": 9.0,
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "description": "刹车过热 的贡献。0 = 等同于关掉该信号。"
+        },
+        {
+          "key": "w_air_pressure",
+          "type": "number",
+          "label": "  └ 气压不足权重",
+          "default": 8.0,
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "description": "气压不足 的贡献。0 = 等同于关掉该信号。"
+        },
+        {
+          "key": "w_fuel",
+          "type": "number",
+          "label": "  └ 缺油权重",
+          "default": 5.0,
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "description": "缺油 的贡献。0 = 等同于关掉该信号。"
+        },
+        {
+          "key": "w_wheels_off",
+          "type": "number",
+          "label": "  └ 轮子离地权重",
+          "default": 20.0,
+          "min": 0.0,
+          "max": 100.0,
+          "step": 1.0,
+          "description": "轮子离地 的贡献。0 = 等同于关掉该信号。"
         }
       ]
     },
