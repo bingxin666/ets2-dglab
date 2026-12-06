@@ -484,16 +484,22 @@ class SchemeEngine:
         s = self.settings
         reach = 0.0
 
-        # 超速：随超速量线性抬升。容差内不算（防定速巡航抖动）。
+        # 超速：这是**用户最需要即时感知**的违规，所以给得比损伤更狠。
+        # 之前给 12%~22%，在 always_on 的 50%+ 背景上几乎感觉不到，
+        # 用户实测反馈「超速没触发」。现在拉到 18%~32%，且不再被损伤稀释。
+        #
+        # 注意：ETS2 的 speedLimit 在某些路段会是 0（无标志/刚切路段），
+        # 这时无法判定超速。这不是 bug，但必须**可诊断** ——
+        # 由 _reach_reason() 回报「有限速数据」与否，日志里能看出来。
         if s.a_overspeed:
             limit = _f(snap, "speed_limit_kmh")
             speed = _f(snap, "speed_kmh")
             if limit > 1.0:
                 over = speed - limit - s.overspeed_tolerance_kmh
                 if over > 0:
-                    # 超 0 -> 12%，超 25+ -> 22%
+                    # 超 0 -> 18%，超 25+ -> 32%
                     t = _clamp(over / 25.0, 0.0, 1.0)
-                    reach += 12.0 + 10.0 * t
+                    reach += 18.0 + 14.0 * t
 
         # 离地：轮子不着地但还在跑，一直压着一档强度
         on_ground = _i(snap, "wheels_on_ground")

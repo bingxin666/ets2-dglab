@@ -184,6 +184,57 @@ class TestStatusPublishing:
         for s in fields["startup_check"]["steps"]:
             assert s["state"] in M._VALID_STATES
 
+    def test_overspeed_diagnostics_reported(self):
+        """面板要能看到超速状态，否则「没触发」无法自助排查。"""
+        c = CapturingClient()
+        p = M.Plugin(SchemeEngine(Settings()), None, c)
+        p._last_snapshot_ok_at = 100.0
+        p._publish_status(Snap(speed_kmh=95.0), 100.5)
+        # Snap 的 speed_limit_kmh 默认 0 -> 应报「无限速数据」
+        assert c.sent[0]["fields"]["overspeed"] == "无限速数据"
+
+    def test_overspeed_diagnostics_with_limit(self):
+        c = CapturingClient()
+        p = M.Plugin(SchemeEngine(Settings()), None, c)
+        p._last_snapshot_ok_at = 100.0
+        snap = Snap(speed_kmh=100.0)
+        snap.speed_limit_kmh = 90.0
+        p._publish_status(snap, 100.5)
+        got = c.sent[0]["fields"]["overspeed"]
+        assert got.startswith("超 ") and "9.5" in got, got
+
+    def test_overspeed_diagnostics_not_exceeded(self):
+        c = CapturingClient()
+        p = M.Plugin(SchemeEngine(Settings()), None, c)
+        p._last_snapshot_ok_at = 100.0
+        snap = Snap(speed_kmh=80.0)
+        snap.speed_limit_kmh = 90.0
+        p._publish_status(snap, 100.5)
+        assert c.sent[0]["fields"]["overspeed"] == "未超速"
+
+    def test_state_strength_is_logged(self):
+        """状态型（超速/离地）的持续强度变化要能看见。"""
+        c = CapturingClient()
+        p = M.Plugin(SchemeEngine(Settings()), None, c)
+        p._dispatch(Command(payload={
+            "op": "trigger", "action": "strength", "delta_pct": 28,
+            "strength_mode": "permanent", "duration_s": 0.0,
+            "channel": "a", "label": "超速 8",
+        }))
+        logs = [m["message"] for m in c.sent if m.get("op") == "log"]
+        assert any("超速" in m and "28" in m for m in logs), logs
+
+    def test_plain_damage_strength_not_logged(self):
+        """纯车况（损伤基线）仍不记，避免刷屏。"""
+        c = CapturingClient()
+        p = M.Plugin(SchemeEngine(Settings()), None, c)
+        p._dispatch(Command(payload={
+            "op": "trigger", "action": "strength", "delta_pct": 20,
+            "strength_mode": "permanent", "duration_s": 0.0,
+            "channel": "a", "label": "车况",
+        }))
+        assert [m for m in c.sent if m.get("op") == "log"] == []
+
     def test_dry_run_does_not_send(self):
         c = CapturingClient()
         p = M.Plugin(SchemeEngine(Settings()), None, c, dry_run=True)

@@ -267,20 +267,23 @@ class Plugin:
             self.log("warning", "指令被客户端护栏拦下，检查字段是否越界")
 
     def _log_command(self, payload: dict) -> None:
-        """把每条真正发出的电击指令写进 DGHub 日志面板。
-
-        只记 rollback（瞬时电击），不记 permanent baseline 更新 ——
-        后者每 2 秒就可能刷一条，会把面板淹没。
-        """
-        if payload.get("strength_mode") != "rollback":
-            return
+        """把每条真正发出的电击指令写进 DGHub 日志面板。"""
         label = payload.get("label") or "未知"
         delta = payload.get("delta_pct", 0)
-        dur = payload.get("duration_s", 0)
         ch = payload.get("channel", "both")
-        preset = payload.get("preset")
-        extra = f" 波形={preset}" if preset else ""
-        self.log("info", f"⚡ {label} +{delta}% {dur:g}s ch={ch}{extra}")
+
+        if payload.get("strength_mode") == "rollback":
+            dur = payload.get("duration_s", 0)
+            preset = payload.get("preset")
+            extra = f" 波形={preset}" if preset else ""
+            self.log("info", f"⚡ {label} +{delta}% {dur:g}s ch={ch}{extra}")
+            return
+
+        # permanent（持续强度）默认不记 —— 每 2 秒一条会淹没面板。
+        # 但**状态型信号**（超速/离地/侧倾）的强度变化正是用户最想确认的，
+        # 而且它有节流、变化不频繁，值得记一条。
+        if label != "车况":
+            self.log("info", f"▲ {label} 持续强度 {delta}% ch={ch}")
 
     # -- 服务端消息 -------------------------------------------------------
     def _on_message(self, msg: dict) -> None:
@@ -378,6 +381,20 @@ class Plugin:
             "last": _clip(self.engine.last_reason or "", 40),
             "recent": [_clip(x, 24) for x in self._recent[-5:]],
         }
+        # 超速诊断：把「限速有没有读到」「超了多少」直接摆到面板上。
+        # 用户实测反馈「超速没触发」时，多半是这条路段的 speedLimit 为 0，
+        # 这类问题没有可观测数据就没法自助排查。
+        if snap is not None and self.engine.settings.a_overspeed:
+            limit = float(getattr(snap, "speed_limit_kmh", 0.0) or 0.0)
+            speed = float(getattr(snap, "speed_kmh", 0.0) or 0.0)
+            if limit > 1.0:
+                over = speed - limit - self.engine.settings.overspeed_tolerance_kmh
+                if over > 0:
+                    fields["overspeed"] = f"超 {over:.1f} km/h"
+                else:
+                    fields["overspeed"] = "未超速"
+            else:
+                fields["overspeed"] = "无限速数据"
         self.client.send({"op": "status", "fields": fields})
 
     # -- 日志 -------------------------------------------------------------
