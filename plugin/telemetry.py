@@ -624,11 +624,13 @@ class TelemetryReader(object):
 
     def __init__(
         self,
-        map_name: str = DEFAULT_MAP_NAME,
+        map_name: Optional[str] = None,
         size: int = MAP_SIZE,
         source: Optional[Callable[[], bytes]] = None,
     ) -> None:
-        self.map_name = map_name
+        # 用 None 哨兵、运行时取模块常量，而不是把 DEFAULT_MAP_NAME 绑进
+        # 默认参数 —— 后者在函数定义时就固定了，测试想改默认映射名改不动。
+        self.map_name = map_name if map_name is not None else DEFAULT_MAP_NAME
         self.size = int(size) if size and int(size) > 0 else MAP_SIZE
         self.source = source
         self._handle = None

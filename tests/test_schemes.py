@@ -146,12 +146,23 @@ class TestSchemeA:
         p = e.on_snapshot(FakeSnapshot(accel_long=200.0), now=10.0)[0].payload
         assert p["delta_pct"] <= 20
 
-    def test_crash_cooldown(self):
+    def test_crash_is_edge_triggered(self):
+        """碰撞是边沿触发：持续高加速度不该反复电。"""
         e = _engine()
         snap = FakeSnapshot(accel_long=20.0)
-        assert e.on_snapshot(snap, now=10.0)
+        assert e.on_snapshot(snap, now=10.0), "撞上的那一刻要电"
+        # 冲击持续存在，不刷新 —— 同一个"碰撞"只算一次
         assert e.on_snapshot(snap, now=10.5) == []
-        assert e.on_snapshot(snap, now=13.0), "冷却过后应能再次触发"
+        assert e.on_snapshot(snap, now=13.0) == []
+
+    def test_crash_refires_after_recovering(self):
+        """撞完恢复平稳，再撞一次应该重新电。"""
+        e = _engine()
+        crash = FakeSnapshot(accel_long=20.0)
+        calm = FakeSnapshot(accel_long=0.0)
+        assert e.on_snapshot(crash, now=10.0)
+        e.on_snapshot(calm, now=11.0)              # 恢复
+        assert e.on_snapshot(crash, now=20.0), "第二次碰撞应重新触发"
 
     def test_rollover_needs_airborne_wheels(self):
         e = _engine()
@@ -168,82 +179,69 @@ class TestSchemeA:
         p = e.on_snapshot(FakeSnapshot(accel_lat=20.0, wheels_on_ground=0), now=10.0)[0].payload
         assert p["delta_pct"] == 40
 
-    def test_overspeed_needs_hold_time(self):
+    # -- 超速：持续状态，走持续强度（不再是一次性电击）------------------
+    def test_overspeed_drives_sustained_not_discrete(self):
+        """超速是持续状态：应产生 permanent 持续强度，不是 rollback 电击。"""
         e = _engine()
         snap = FakeSnapshot(speed_kmh=100.0, speed_limit_kmh=80.0)
-        assert e.on_snapshot(snap, now=10.0) == []          # 刚开始超
-        assert e.on_snapshot(snap, now=11.0) == []          # 还在等
-        cmds = e.on_snapshot(snap, now=12.1)                # 超过 hold
-        assert cmds and cmds[0].payload["label"] == "超速"
+        e.on_snapshot(snap, now=10.0)                 # 基准
+        cmds = e.on_snapshot(snap, now=11.0)
+        modes = {c.payload["strength_mode"] for c in cmds}
+        assert "permanent" in modes, cmds
+        assert "rollback" not in modes, "超速不该产生一次性电击"
 
-    def test_overspeed_resets_when_slowing(self):
+    def test_sustained_overspeed_does_not_repeat(self):
+        """持续超速 60 秒：只该有一条持续强度，不能反复电。"""
         e = _engine()
-        fast = FakeSnapshot(speed_kmh=100.0, speed_limit_kmh=80.0)
-        e.on_snapshot(fast, now=10.0)
-        e.on_snapshot(fast, now=11.0)
-        e.on_snapshot(FakeSnapshot(speed_kmh=70.0, speed_limit_kmh=80.0), now=11.5)
-        # 重新超速要从头计时
-        assert e.on_snapshot(fast, now=12.0) == []
-        assert e.on_snapshot(fast, now=14.1)
+        snap = FakeSnapshot(speed_kmh=100.0, speed_limit_kmh=80.0)
+        shots = 0
+        for t in range(60):
+            for c in e.on_snapshot(snap, float(t)):
+                if c.payload.get("strength_mode") == "rollback":
+                    shots += 1
+        assert shots == 0, f"持续超速产生了 {shots} 次瞬时电击"
 
-    def test_overspeed_scales_with_amount(self):
-        def delta(kmh: float) -> int:
+    def test_overspeed_strength_scales_with_amount(self):
+        """超得越多，持续强度越高。"""
+        def level(kmh: float) -> int:
             e = _engine()
-            snap = FakeSnapshot(speed_kmh=kmh, speed_limit_kmh=80.0)
-            e.on_snapshot(snap, now=10.0)
-            return e.on_snapshot(snap, now=13.0)[0].payload["delta_pct"]
+            e.on_snapshot(FakeSnapshot(speed_kmh=kmh, speed_limit_kmh=80.0), now=0.0)
+            for c in e.on_snapshot(FakeSnapshot(speed_kmh=kmh, speed_limit_kmh=80.0),
+                                   now=10.0):
+                if c.payload.get("strength_mode") == "permanent":
+                    return c.payload["delta_pct"]
+            return 0
 
-        assert delta(120.0) > delta(85.0)
+        assert level(120.0) > level(85.0) > 0
 
-    # -- 超速阈值：只要超过限速就触发（用户要求）-------------------------
-    def test_overspeed_fires_on_just_over_limit(self):
-        """超 0% —— 只要比限速快一点点就触发，不需要超 15%。"""
-        e = _engine()
-        snap = FakeSnapshot(speed_kmh=81.0, speed_limit_kmh=80.0)   # 超 1 km/h
-        e.on_snapshot(snap, now=10.0)
-        cmds = e.on_snapshot(snap, now=13.0)
-        assert cmds and cmds[0].payload["label"] == "超速"
+    def test_slowing_down_releases_sustained_strength(self):
+        """降速后持续强度要回落，不能一直绷着。"""
+        e = _engine(damage_weight=0.0)
+        fast = FakeSnapshot(speed_kmh=100.0, speed_limit_kmh=80.0)
+        e.on_snapshot(fast, now=0.0)
+        assert e.on_snapshot(fast, now=10.0)          # 抬起来了
+        slow = FakeSnapshot(speed_kmh=70.0, speed_limit_kmh=80.0)
+        cmds = e.on_snapshot(slow, now=20.0)
+        assert any(c.payload.get("delta_pct") == 0 for c in cmds), cmds
 
-    def test_overspeed_at_exact_limit_does_not_fire(self):
-        """正好等于限速不算超速。"""
-        e = _engine()
+    def test_overspeed_at_limit_gives_no_sustained(self):
+        e = _engine(damage_weight=0.0)
         snap = FakeSnapshot(speed_kmh=80.0, speed_limit_kmh=80.0)
-        e.on_snapshot(snap, now=10.0)
-        assert e.on_snapshot(snap, now=13.0) == []
+        e.on_snapshot(snap, now=0.0)
+        assert e.on_snapshot(snap, now=10.0) == []
 
-    def test_overspeed_below_limit_does_not_fire(self):
-        e = _engine()
-        snap = FakeSnapshot(speed_kmh=79.0, speed_limit_kmh=80.0)
-        e.on_snapshot(snap, now=10.0)
-        assert e.on_snapshot(snap, now=13.0) == []
-
-    def test_overspeed_tolerance_configurable_to_zero(self):
-        """容差设 0：超 0.1 km/h 就触发。"""
-        e = _engine(overspeed_tolerance_kmh=0.0)
-        snap = FakeSnapshot(speed_kmh=80.1, speed_limit_kmh=80.0)
-        e.on_snapshot(snap, now=10.0)
-        assert e.on_snapshot(snap, now=13.0)
-
-    def test_overspeed_within_default_tolerance_is_quiet(self):
-        """默认 0.5 km/h 容差内不触发，避免定速巡航在临界线抖动连续电。"""
-        e = _engine()
+    def test_overspeed_tolerance_is_honoured(self):
+        """容差内不抬强度。"""
+        e = _engine(damage_weight=0.0, overspeed_tolerance_kmh=0.5)
         snap = FakeSnapshot(speed_kmh=80.3, speed_limit_kmh=80.0)
-        e.on_snapshot(snap, now=10.0)
-        assert e.on_snapshot(snap, now=13.0) == []
+        e.on_snapshot(snap, now=0.0)
+        assert e.on_snapshot(snap, now=10.0) == []
 
-    def test_overspeed_is_absolute_not_ratio(self):
-        """低速路也灵敏：限速 20 超 2 km/h 就该触发（按比例 1.15 需要超 3）。"""
-        e = _engine()
-        snap = FakeSnapshot(speed_kmh=22.0, speed_limit_kmh=20.0)
-        e.on_snapshot(snap, now=10.0)
-        assert e.on_snapshot(snap, now=13.0)
-
-    def test_no_speed_limit_data_is_quiet(self):
-        """限速为 0（未采到）时不能把任何速度都判成超速。"""
-        e = _engine()
+    def test_no_speed_limit_gives_no_sustained(self):
+        e = _engine(damage_weight=0.0)
         snap = FakeSnapshot(speed_kmh=200.0, speed_limit_kmh=0.0)
-        e.on_snapshot(snap, now=10.0)
-        assert e.on_snapshot(snap, now=13.0) == []
+        e.on_snapshot(snap, now=0.0)
+        assert e.on_snapshot(snap, now=10.0) == []
 
     def test_fined_edge_trigger_only_once(self):
         e = _engine()
@@ -310,21 +308,127 @@ class TestThrottle:
         assert self._rollback(e.on_snapshot(FakeSnapshot(accel_long=20.0), now=12.5))
 
     def test_cooldown_is_per_event_key(self):
+        """不同事件各自独立：一个事件的冷却不影响另一个。"""
         e = _engine(min_interval_s=0.0)
-        e.on_snapshot(FakeSnapshot(accel_long=20.0), now=10.0)
-        # crash 冷却 2s：0.5s 后同事件不发
-        assert self._rollback(e.on_snapshot(FakeSnapshot(accel_long=20.0), now=10.5)) == []
-        # 但另一个事件 key 能发（余震窗口已过，用超速来验另一个 key）
-        fast = FakeSnapshot(speed_kmh=130.0, speed_limit_kmh=80.0)
-        t = 20.0
-        e.on_snapshot(fast, now=t)
-        e.on_snapshot(fast, now=t + 1.0)
-        got = self._rollback(e.on_snapshot(fast, now=t + 2.5))
-        assert got and got[0]["label"] == "超速"
+        assert self._rollback(e.on_snapshot(
+            FakeSnapshot(fined=True, fine_amount=3000), now=10.0))
+        # 任务取消是另一个 key。全局最短间隔有 0.2s 安全下限，
+        # 所以要跨过它才能验证「互不干扰」这件事本身。
+        got = self._rollback(e.on_snapshot(FakeSnapshot(job_cancelled=True), now=10.5))
+        assert got and got[0]["label"] == "任务取消", "不同事件应互不干扰"
+
+    def test_same_event_blocked_within_cooldown(self):
+        """同一个事件在冷却内不重复。"""
+        e = _engine(min_interval_s=0.0)
+        fine = FakeSnapshot(fined=True, fine_amount=3000)
+        assert self._rollback(e.on_snapshot(fine, now=10.0))
+        e.on_snapshot(FakeSnapshot(fined=False), now=11.0)     # 回落
+        assert self._rollback(e.on_snapshot(fine, now=11.5)) == []  # 3s 冷却中
+        assert self._rollback(e.on_snapshot(fine, now=14.0)), "冷却过后可再触发"
 
     def test_all_cooldowns_positive(self):
         for k, v in DEFAULT_EVENT_COOLDOWN.items():
             assert v > 0, k
+
+
+# --------------------------------------------------------------------------
+# 状态型 vs 事件型：这是本引擎最容易写错的地方
+# --------------------------------------------------------------------------
+class TestStateVsEvent:
+    """用户反馈的那个 bug 的回归测试。
+
+    「有些（比如超速）只触发一次是不是不合理...因为我持续超速」
+
+    正确语义分两类：
+    - **状态型**（超速/离地/持续侧倾）→ 折算成持续强度，一直保持，降下来自动收
+    - **事件型**（碰撞/翻车/罚款/任务取消/货损增量）→ 只在发生那一刻电一次，
+      状态持续期间不重复
+    """
+
+    STATE_CASES = [
+        ("超速", FakeSnapshot(speed_kmh=95.0, speed_limit_kmh=80.0)),
+        ("离地", FakeSnapshot(wheels_on_ground=2, speed_kmh=60.0)),
+    ]
+
+    EVENT_CASES = [
+        ("碰撞", FakeSnapshot(accel_long=20.0)),
+        ("翻车", FakeSnapshot(accel_lat=20.0, wheels_on_ground=0)),
+        ("罚款", FakeSnapshot(fined=True, fine_amount=3000)),
+        ("任务取消", FakeSnapshot(job_cancelled=True)),
+    ]
+
+    @pytest.mark.parametrize("name,snap", STATE_CASES)
+    def test_state_signals_never_emit_discrete_shocks(self, name, snap):
+        """状态型信号在持续期间一次瞬时电击都不该产生。"""
+        e = _engine()
+        shots = 0
+        for t in range(120):
+            for c in e.on_snapshot(snap, float(t)):
+                if c.payload.get("strength_mode") == "rollback":
+                    shots += 1
+        assert shots == 0, f"{name} 产生了 {shots} 次重复电击"
+
+    @pytest.mark.parametrize("name,snap", EVENT_CASES)
+    def test_event_signals_fire_exactly_once(self, name, snap):
+        """事件型信号在状态持续 120 秒期间只电一次。"""
+        e = _engine()
+        shots = 0
+        for t in range(120):
+            for c in e.on_snapshot(snap, float(t)):
+                if c.payload.get("strength_mode") == "rollback":
+                    shots += 1
+        assert shots == 1, f"{name} 触发了 {shots} 次，应该恰好 1 次"
+
+    @pytest.mark.parametrize("name,snap", EVENT_CASES)
+    def test_event_can_refire_after_recovery(self, name, snap):
+        """状态恢复后再次发生，应该能重新触发。"""
+        attr = {"碰撞": "accel_long", "翻车": "accel_lat",
+                "罚款": "fined", "任务取消": "job_cancelled"}[name]
+        calm = FakeSnapshot(**{attr: 0 if attr != "fined" and attr != "job_cancelled" else False})
+        e = _engine()
+        assert any(c.payload.get("strength_mode") == "rollback"
+                   for c in e.on_snapshot(snap, now=10.0)), f"{name} 首次应触发"
+        e.on_snapshot(calm, now=20.0)                        # 恢复
+        assert any(c.payload.get("strength_mode") == "rollback"
+                   for c in e.on_snapshot(snap, now=40.0)), f"{name} 恢复后应能再触发"
+
+    def test_blocked_edge_is_not_consumed(self):
+        """被冷却挡掉的那一帧不能把边沿"吃掉"。
+
+        这是实测发现的 bug：先置 _state=True 再尝试触发，
+        被冷却拒绝后状态已经是 True，之后永远检测不到新边沿。
+        """
+        e = _engine(min_interval_s=10.0)   # 全局间隔很长
+        fine = FakeSnapshot(fined=True, fine_amount=3000)
+        assert any(c.payload.get("strength_mode") == "rollback"
+                   for c in e.on_snapshot(fine, now=0.0))
+        e.on_snapshot(FakeSnapshot(fined=False), now=20.0)   # 恢复
+        # 此刻再罚款：被 10s 全局间隔挡下
+        e._last_event_at = 999.0                              # 模拟刚电过
+        blocked = [c for c in e.on_snapshot(fine, now=1000.0)
+                   if c.payload.get("strength_mode") == "rollback"]
+        assert blocked == [], "被挡住时不该发出"
+        assert e._state.get("fined") is False, "被挡住的边沿不能被消费"
+
+    def test_sustained_strength_has_readable_label(self):
+        """持续强度要带上原因，用户才知道为什么在电。"""
+        e = _engine()
+        snap = FakeSnapshot(speed_kmh=95.0, speed_limit_kmh=80.0)
+        e.on_snapshot(snap, now=0.0)
+        cmds = e.on_snapshot(snap, now=10.0)
+        perms = [c for c in cmds if c.payload.get("strength_mode") == "permanent"]
+        assert perms and "超速" in perms[0].payload["label"]
+
+    def test_rollover_shows_as_event_then_state(self):
+        """翻车：那一刻一次电击，之后转为持续强度。"""
+        e = _engine()
+        snap = FakeSnapshot(accel_lat=20.0, wheels_on_ground=0)
+        t0 = e.on_snapshot(snap, now=0.0)
+        assert any(c.payload.get("strength_mode") == "rollback" for c in t0), "翻车瞬间应电一次"
+        t1 = e.on_snapshot(snap, now=5.0)
+        assert any(c.payload.get("strength_mode") == "permanent" for c in t1), "之后应转为持续"
+        t2 = e.on_snapshot(snap, now=10.0)
+        assert not [c for c in t2 if c.payload.get("strength_mode") == "rollback"]
 
 
 # --------------------------------------------------------------------------
@@ -740,10 +844,20 @@ class TestRobustness:
             assert _engine(tone=tone).describe()
 
     def test_stats_count_events(self):
+        """两次独立碰撞（中间恢复）应计 2 次。"""
         e = _engine(min_interval_s=0.0)
-        e.on_snapshot(FakeSnapshot(accel_long=20.0), now=10.0)
-        e.on_snapshot(FakeSnapshot(accel_long=20.0), now=100.0)
+        crash = FakeSnapshot(accel_long=20.0)
+        e.on_snapshot(crash, now=10.0)
+        e.on_snapshot(FakeSnapshot(accel_long=0.0), now=20.0)   # 恢复
+        e.on_snapshot(crash, now=100.0)
         assert e.stats.get("crash", 0) == 2
+
+    def test_stats_do_not_count_sustained_state(self):
+        """持续状态不计入事件统计。"""
+        e = _engine(min_interval_s=0.0)
+        for t in range(20):
+            e.on_snapshot(FakeSnapshot(speed_kmh=100.0, speed_limit_kmh=80.0), float(t))
+        assert e.stats.get("overspeed", 0) == 0
 
     def test_clamp(self):
         assert _clamp(5, 0, 10) == 5

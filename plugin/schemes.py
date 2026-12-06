@@ -209,6 +209,16 @@ class SchemeEngine:
         # 超速持续计时
         self._overspeed_since: float | None = None
 
+        #: 各"事件型"信号上一次的开关状态，用于边沿触发。
+        #: 只有从 False -> True 那一刻才算"发生了这件事"，
+        #: 状态持续期间不会再电。这是防止"持续状态被当成重复事件"的核心。
+        self._state: dict[str, bool] = {
+            "crash": False,
+            "rollover": False,
+            "fined": False,
+            "job_cancelled": False,
+        }
+
         # 上一次触发后向包络用的起点
         self._crash_after_until: float = 0.0
 
@@ -261,7 +271,9 @@ class SchemeEngine:
         out: list[Command] = []
         if self.settings.a_enabled:
             out.extend(self._scheme_a(prev, snap, now))
-        if self.settings.d_enabled:
+        # 持续强度始终要算：A 的「超速/离地/侧倾」和 D 的「损伤」共用一个通道，
+        # 任一方案开着都得更新 baseline。
+        if self.settings.a_enabled or self.settings.d_enabled:
             out.extend(self._scheme_d(snap, prev, now))
         return out
 
@@ -270,9 +282,11 @@ class SchemeEngine:
         out: list[Command] = []
         s = self.settings
 
-        # 1) 碰撞：纵向冲击尖峰
+        # 1) 碰撞：纵向冲击尖峰。**边沿触发** —— 只有从「没撞」变成「撞了」
+        #    的那一刻才电。持续高加速度（比如被一直顶着）不该反复触发。
         impact = abs(_f(snap, "accel_long"))
-        if s.a_crash and impact >= s.crash_threshold:
+        crash_now = s.a_crash and impact >= s.crash_threshold
+        if crash_now and not self._state.get("crash"):
             # 越猛越强，阈值 -> 小档，2x 阈值 -> 满档
             t = _clamp((impact - s.crash_threshold) / max(s.crash_threshold, 1e-6), 0.0, 1.0)
             delta = 18 + (s.crash_max_delta - 18) * t
@@ -280,13 +294,16 @@ class SchemeEngine:
                 "crash", delta, 0.8, s.preset_impact,
                 label="碰撞", name=f"撞击 {impact:.1f} m/s²", now=now,
             )
-            # 只有真的电了才开余震窗口。被节流挡掉的那一帧不该留下余震。
             if fired:
+                self._state["crash"] = True
+                # 只有真的电了才开余震窗口
                 self._crash_after_until = now + 3.0
             out += fired
+        elif not crash_now:
+            self._state["crash"] = False
 
         # 2) 碰撞余震：撞完 3 秒内给一个渐弱尾包
-        elif s.a_crash_after and self._crash_after_until and now < self._crash_after_until:
+        if not crash_now and s.a_crash_after and self._crash_after_until and now < self._crash_after_until:
             if self._cooldown_ok("crash_after", now, cooldown=2.0):
                 remain = self._crash_after_until - now
                 fade = _clamp(remain / 3.0, 0.0, 1.0)
@@ -295,65 +312,46 @@ class SchemeEngine:
                     label="余震", name="车身余震", now=now, cooldown=2.0,
                 )
 
-        # 3) 翻车 / 侧倾：横向冲击 + 轮子离地
+        # 3) 翻车：**边沿触发**。翻出去那一刻电一次；
+        #    之后车侧躺着的持续姿态由 _scheme_sustained() 负责。
         lat = abs(_f(snap, "accel_lat"))
         on_ground = _i(snap, "wheels_on_ground")
-        if s.a_rollover and lat >= s.lateral_threshold and on_ground <= 4:
-            if self._cooldown_ok("rollover", now):
-                out += self._fire(
-                    "rollover", s.max_delta_pct, 2.5, s.preset_impact,
-                    label="翻车", name=f"侧倾 {lat:.1f} m/s² / 着地 {on_ground}",
-                    now=now,
-                )
+        roll_now = s.a_rollover and lat >= s.lateral_threshold and on_ground <= 4
+        if roll_now and not self._state.get("rollover"):
+            fired = self._fire(
+                "rollover", s.max_delta_pct, 2.5, s.preset_impact,
+                label="翻车", name=f"侧倾 {lat:.1f} m/s² / 着地 {on_ground}",
+                now=now,
+            )
+            if fired:
+                self._state["rollover"] = True
+            out += fired
+        elif not roll_now:
+            self._state["rollover"] = False
 
-        # 4) 冲出路面：轮子不着地但速度还不低
-        speed_kmh = _f(snap, "speed_kmh")
-        if s.a_airborne and on_ground < 4 and speed_kmh > 30 and lat < s.lateral_threshold:
-            if self._cooldown_ok("airborne", now):
-                out += self._fire(
-                    "airborne", 25, 1.2, s.preset_impact,
-                    label="离地", name=f"着地轮 {on_ground} / {speed_kmh:.0f} km/h",
-                    now=now,
-                )
+        # 4) 冲出路面 / 超速 / 持续侧倾是**持续状态**，由 _scheme_sustained() 负责，
+        #    这里不发射离散电击 —— 否则会变成"每几秒重复一次"，既非持续也非一次性。
 
-        # 5) 超速：只要实际速度超过限速（哪怕是 0.1 km/h）就算
-        #
-        # 判定用绝对 km/h 差，不用比例 —— 限速 80 时超 1 km/h 触发，
-        # 限速 20 时也超 1 km/h 触发，不因低速路而变得迟钝。
-        # 加 0.5 km/h 的容差是防抖：遥测本身有量化噪声，
-        # 定速巡航压在限速线上时会在临界值来回跳，否则会连续触发。
-        limit = _f(snap, "speed_limit_kmh")
-        if not s.a_overspeed:
-            self._overspeed_since = None
-        elif limit > 1.0 and speed_kmh > limit + s.overspeed_tolerance_kmh:
-            if self._overspeed_since is None:
-                self._overspeed_since = now
-            held = now - self._overspeed_since
-            if held >= s.overspeed_hold_s and self._cooldown_ok("overspeed", now):
-                over_kmh = speed_kmh - limit
-                # 超得越多越强：0 km/h -> 12%，25 km/h 以上 -> 20%
-                t = _clamp(over_kmh / 25.0, 0.0, 1.0)
-                out += self._fire(
-                    "overspeed", 12 + 8 * t, 0.6, s.preset_impact,
-                    label="超速",
-                    name=f"{speed_kmh:.1f} / 限 {limit:.0f} km/h（超 {over_kmh:.1f}）",
-                    now=now,
-                )
-        else:
-            self._overspeed_since = None
-
-        # 6) 罚款：按金额映射档位
-        if (s.a_fined and prev is not None
-                and getattr(snap, "fined", False) and not getattr(prev, "fined", False)):
+        # 5) 罚款：**边沿触发**，按金额映射档位。
+        #    关键：只有在真的发出电击后才把 _state 置为 True。
+        #    否则被冷却挡掉的那一帧会把状态推进到 True，
+        #    后面再超速/再罚款就永远检测不到边沿了（实测会漏触发）。
+        fined_now = getattr(snap, "fined", False)
+        if s.a_fined and fined_now and not self._state.get("fined"):
             amount = _i(snap, "fine_amount")
             t = _clamp(amount / max(s.fine_amount_scale, 1), 0.0, 1.0)
             delta = s.fine_delta_small + (s.fine_delta_large - s.fine_delta_small) * t
-            out += self._fire(
+            fired = self._fire(
                 "fined", delta, 1.0, s.preset_impact,
                 label="罚款", name=f"罚款 {amount}", now=now,
             )
+            if fired:
+                self._state["fined"] = True
+            out += fired
+        elif not fined_now:
+            self._state["fined"] = False
 
-        # 7) 货损增加：按增量给强度
+        # 6) 货损增加：按**增量**给强度（天然就是边沿：只有变大才触发）
         if s.a_cargo_damage and prev is not None:
             for key, cur, prv, label in (
                 ("cargo_damage", _f(snap, "cargo_damage"), _f(prev, "cargo_damage"), "货损"),
@@ -368,69 +366,92 @@ class SchemeEngine:
                         label=label, name=f"{label} +{d * 100:.1f}%", now=now,
                     )
 
-        # 8) 任务取消
-        if (s.a_job_cancelled and prev is not None
-                and getattr(snap, "job_cancelled", False)
-                and not getattr(prev, "job_cancelled", False)):
-            out += self._fire(
+        # 7) 任务取消：**边沿触发**（同样只在真的发出后才置位）
+        cancel_now = getattr(snap, "job_cancelled", False)
+        if s.a_job_cancelled and cancel_now and not self._state.get("job_cancelled"):
+            fired = self._fire(
                 "job_cancelled", 40, 3.0, s.preset_impact,
                 label="任务取消", name="任务被取消", now=now,
             )
+            if fired:
+                self._state["job_cancelled"] = True
+            out += fired
+        elif not cancel_now:
+            self._state["job_cancelled"] = False
 
         return out
 
-    # -- 方案 D：拟真损伤 ------------------------------------------------
+    # -- 持续强度：损伤(D) + 行驶状态(A) 合并成一条 baseline --------------
     def _scheme_d(self, snap: Any, prev: Any, now: float) -> list[Command]:
-        """把磨损/货损算成一条持续 baseline，节流后再发。
+        """把「损伤 + 持续行驶状态」合成一条持续强度，节流后再发。
 
-        信号总开关 ``d_enabled`` 关掉时，直接回落到 ``idle_strength``
-        （由 ``on_snapshot`` 不给本函数机会调用实现），这里不再重复判断。
+        为什么要合并 A 和 D：
+
+        ``超速`` / ``离地`` / ``持续侧倾`` 描述的是**当前正在持续的状态**，
+        不是"某一刻发生了什么"。用「事件 + 冷却」表达它们，结果就是
+        每 5 秒重复电一次 —— 既不持续，也不一次性，手感是错的。
+
+        改成持续强度后：超速时强度随超速量抬升并一直保持，一降速立刻回落。
+        撞车 / 罚款 / 任务取消 / 货损增量仍然是真事件，继续走 ``_fire()``。
         """
         s = self.settings
 
-        # 每个信号只有在开关打开时按自己的权重累加。
-        # 权重和开关是两条独立途径：关开关 = 该信号完全不参与；
-        # 调权重 = 参与但力度不同。用户从面板上都能改。
+        # --- D：损伤部分 ---
         damage = 0.0
-        if s.d_engine:
-            damage += s.w_engine * _f(snap, "wear_engine")
-        if s.d_transmission:
-            damage += s.w_transmission * _f(snap, "wear_transmission")
-        if s.d_chassis:
-            damage += s.w_chassis * _f(snap, "wear_chassis")
-        if s.d_wheels:
-            damage += s.w_wheels * _f(snap, "wear_wheels")
-        if s.d_cargo:
-            damage += s.w_trailer_cargo * _f(snap, "trailer_cargo_damage")
-            damage += s.w_cargo * _f(snap, "cargo_damage")
+        if s.d_enabled:
+            # 每个信号只有在开关打开时按自己的权重累加。
+            # 权重和开关是两条独立途径：关开关 = 该信号完全不参与；
+            # 调权重 = 参与但力度不同。用户从面板上都能改。
+            if s.d_engine:
+                damage += s.w_engine * _f(snap, "wear_engine")
+            if s.d_transmission:
+                damage += s.w_transmission * _f(snap, "wear_transmission")
+            if s.d_chassis:
+                damage += s.w_chassis * _f(snap, "wear_chassis")
+            if s.d_wheels:
+                damage += s.w_wheels * _f(snap, "wear_wheels")
+            if s.d_cargo:
+                damage += s.w_trailer_cargo * _f(snap, "trailer_cargo_damage")
+                damage += s.w_cargo * _f(snap, "cargo_damage")
 
-        # 附加项：刹车过热 / 气压不足 / 缺油 / 轮子不着地
-        if s.d_brake_heat:
-            brake_t = _f(snap, "brake_temperature")
-            if brake_t > 350:
-                damage += min(s.w_brake_heat, (brake_t - 350) / 50.0 * 3.0)
+            if s.d_brake_heat:
+                brake_t = _f(snap, "brake_temperature")
+                if brake_t > 350:
+                    damage += min(s.w_brake_heat, (brake_t - 350) / 50.0 * 3.0)
 
-        if s.d_air_pressure:
-            air = _f(snap, "air_pressure")
-            if 0.0 < air < 6.5:
-                damage += s.w_air_pressure
+            if s.d_air_pressure:
+                air = _f(snap, "air_pressure")
+                if 0.0 < air < 6.5:
+                    damage += s.w_air_pressure
 
-        if s.d_fuel:
-            fuel = _f(snap, "fuel")
-            cap = _f(snap, "fuel_capacity")
-            if cap > 1.0 and fuel / cap < 0.1:
-                damage += s.w_fuel
+            if s.d_fuel:
+                fuel = _f(snap, "fuel")
+                cap = _f(snap, "fuel_capacity")
+                if cap > 1.0 and fuel / cap < 0.1:
+                    damage += s.w_fuel
 
-        if s.d_wheels_off and _i(snap, "wheels_on_ground") < 4:
-            damage += s.w_wheels_off
+            if s.d_wheels_off and _i(snap, "wheels_on_ground") < 4:
+                damage += s.w_wheels_off
 
-        # 静止时衰减：慢下来就没必要一直绷着
-        speed_kmh = _f(snap, "speed_kmh")
-        factor = s.damage_speed_floor + (1.0 - s.damage_speed_floor) * _clamp(
-            speed_kmh / 80.0, 0.0, 1.0
-        )
+        # --- A：持续行驶状态部分 ---
+        reach = 0.0
+        if s.a_enabled:
+            reach = self._sustained_reach(snap)
+            # 超速 / 离地 / 侧倾这些是"A 的状态"，用 A 的总开关管；
+            # 但它们的强度上限不该超过 max_delta_pct（安全红线）。
+            reach = _clamp(reach, 0.0, float(s.max_delta_pct))
 
-        target = s.idle_strength + s.damage_weight * damage * factor
+        if reach > 0.0:
+            # 行驶状态直接叠加，不乘速度衰减 —— 它本身就是由速度/姿态定义的
+            target = s.idle_strength + s.damage_weight * damage + reach
+        else:
+            # 静止时衰减：慢下来就没必要一直绷着
+            speed_kmh = _f(snap, "speed_kmh")
+            factor = s.damage_speed_floor + (1.0 - s.damage_speed_floor) * _clamp(
+                speed_kmh / 80.0, 0.0, 1.0
+            )
+            target = s.idle_strength + s.damage_weight * damage * factor
+
         target = int(round(_clamp(target, 0.0, 100.0)))
 
         # 节流：步进够大 + 间隔够久 才发，避免刷爆配置写盘
@@ -446,12 +467,65 @@ class SchemeEngine:
         self._last_base_at = now
         delta = target - s.idle_strength
         self._last_base_sent = target
+
+        reason = self._reach_reason(snap) if reach > 0 else "车况"
         payload = self._trigger_payload(
             action="strength", delta_pct=delta,
             mode="permanent", duration_s=0.0, preset="",
-            label="车况", name=f"持续强度 {target}%",
+            label=reason, name=f"持续强度 {target}%",
         )
         return [Command(payload=payload, key="baseline", priority=5)]
+
+    def _sustained_reach(self, snap: Any) -> float:
+        """A 方案里那些**持续状态**折算成强度增量（百分比）。
+
+        返回 0 表示当前没有任何持续状态。
+        """
+        s = self.settings
+        reach = 0.0
+
+        # 超速：随超速量线性抬升。容差内不算（防定速巡航抖动）。
+        if s.a_overspeed:
+            limit = _f(snap, "speed_limit_kmh")
+            speed = _f(snap, "speed_kmh")
+            if limit > 1.0:
+                over = speed - limit - s.overspeed_tolerance_kmh
+                if over > 0:
+                    # 超 0 -> 12%，超 25+ -> 22%
+                    t = _clamp(over / 25.0, 0.0, 1.0)
+                    reach += 12.0 + 10.0 * t
+
+        # 离地：轮子不着地但还在跑，一直压着一档强度
+        on_ground = _i(snap, "wheels_on_ground")
+        if s.a_airborne and on_ground < 4 and _f(snap, "speed_kmh") > 30:
+            # 着地轮越少越强：3 轮 +18%，0 轮 +25%
+            missing = 4 - on_ground
+            reach += min(25.0, 15.0 + 3.0 * missing)
+
+        # 持续侧倾：横向加速度压在阈值以上时保持一档
+        if s.a_rollover:
+            lat = abs(_f(snap, "accel_lat"))
+            if lat >= s.lateral_threshold:
+                t = _clamp((lat - s.lateral_threshold) / max(s.lateral_threshold, 1e-6),
+                           0.0, 1.0)
+                reach += 15.0 + 10.0 * t
+
+        return reach
+
+    def _reach_reason(self, snap: Any) -> str:
+        """给持续强度起个能看懂的名字，用在高强度事件音效与日志里。"""
+        s = self.settings
+        parts = []
+        limit = _f(snap, "speed_limit_kmh")
+        if s.a_overspeed and limit > 1.0:
+            over = _f(snap, "speed_kmh") - limit - s.overspeed_tolerance_kmh
+            if over > 0:
+                parts.append(f"超速 {over:.0f}")
+        if s.a_airborne and _i(snap, "wheels_on_ground") < 4:
+            parts.append("离地")
+        if s.a_rollover and abs(_f(snap, "accel_lat")) >= s.lateral_threshold:
+            parts.append("侧倾")
+        return "+".join(parts) if parts else "车况"
 
     # -- 回收 / 急停 ------------------------------------------------------
     def _retreat(self, now: float, reason: str, *, force: bool = False) -> list[Command]:

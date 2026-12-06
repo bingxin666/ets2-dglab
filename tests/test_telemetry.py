@@ -326,10 +326,23 @@ def test_zero_buffer_parses_to_empty_snapshot():
 # ==========================================================================
 
 
+#: 测试专用的映射名。绝不与游戏的 ``Local\\SCSTelemetry`` 共用。
+TEST_MAP = "Local\\SCSTelemetry__unit_test__"
+
+
 @pytest.fixture()
-def sim():
-    """真的 Local\\SCSTelemetry 映射（大小写、大小都按 SDK）。"""
-    with SimTelemetry(REAL_MAP) as s:
+def sim(monkeypatch):
+    """测试专用映射 + 把 ``TelemetryReader()`` 的默认名指向它。
+
+    为什么不用真实名字：玩家可能正在跑游戏，游戏会持续往
+    ``Local\\SCSTelemetry`` 写数据，和测试写入互相覆盖 —— 实测会导致
+    随机失败（读到 85 km/h 而不是测试写的 10 m/s）。
+
+    这里同时 patch ``DEFAULT_MAP_NAME``，这样测试里写
+    ``TelemetryReader()`` 也会落到测试映射上，不必改几十处调用。
+    """
+    monkeypatch.setattr(telem, "DEFAULT_MAP_NAME", TEST_MAP)
+    with SimTelemetry(TEST_MAP) as s:
         s.zero()
         yield s
 
