@@ -77,9 +77,16 @@
         {
           "key": "a_overspeed",
           "type": "bool",
-          "label": "  └ 超速",
+          "label": "  └ 超速（相对限速）",
           "default": true,
-          "description": "超过限速就触发（默认容差 0.5 km/h），持续一段时间才算。"
+          "description": "超过当前路段限速时持续电。注意：ETS2 1.62 的限速遥测实测恒为 0，这项通常不生效，请优先用下面的「绝对速度阈值」。"
+        },
+        {
+          "key": "a_abs_speed",
+          "type": "bool",
+          "label": "  └ 绝对速度阈值",
+          "default": true,
+          "description": "不看限速，只要开过某个速度就电。不依赖任何缺失数据，推荐主力使用。"
         },
         {
           "key": "a_fined",
@@ -198,6 +205,38 @@
           "max": 20.0,
           "step": 0.1,
           "description": "超限速多少才算超速。0 = 超一点点就触发。"
+        },
+        {
+          "key": "abs_speed_slow_kmh",
+          "type": "number",
+          "label": "速度阈值（开始）",
+          "default": 100.0,
+          "min": 20.0,
+          "max": 250.0,
+          "step": 5.0,
+          "description": "超过这个车速开始电。"
+        },
+        {
+          "key": "abs_speed_fast_kmh",
+          "type": "number",
+          "label": "速度阈值（满档）",
+          "default": 140.0,
+          "min": 20.0,
+          "max": 250.0,
+          "step": 5.0,
+          "description": "到这个车速达到最大强度，中间线性过渡。"
+        },
+        {
+          "key": "abs_speed_min_pct",
+          "type": "percent",
+          "label": "刚超速时的强度",
+          "default": 10
+        },
+        {
+          "key": "abs_speed_max_pct",
+          "type": "percent",
+          "label": "满档强度",
+          "default": 30
         },
         {
           "key": "overspeed_fallback_kmh",

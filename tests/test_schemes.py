@@ -256,14 +256,18 @@ class TestSchemeA:
         assert perms, "应使用真实限速 80 判定为超速"
 
     def test_fallback_zero_means_disabled(self):
-        """兜底设 0 时，无真实限速就不判定超速。"""
-        e = _engine(damage_weight=0.0, overspeed_fallback_kmh=0.0)
+        """兜底设 0 时，无真实限速就不判定超速。
+
+        注意要同时关掉「绝对速度阈值」，否则 200 km/h 会走那条路触发 ——
+        两者是独立的两套判据。
+        """
+        e = _engine(damage_weight=0.0, overspeed_fallback_kmh=0.0, a_abs_speed=False)
         snap = FakeSnapshot(speed_kmh=200.0, speed_limit_kmh=0.0)
         e.on_snapshot(snap, now=0.0)
         assert e.on_snapshot(snap, now=10.0) == []
 
     def test_no_speed_limit_gives_no_sustained(self):
-        e = _engine(damage_weight=0.0)
+        e = _engine(damage_weight=0.0, a_abs_speed=False)
         snap = FakeSnapshot(speed_kmh=200.0, speed_limit_kmh=0.0)
         e.on_snapshot(snap, now=0.0)
         assert e.on_snapshot(snap, now=10.0) == []
@@ -435,6 +439,77 @@ class TestStateVsEvent:
         assert blocked == [], "被挡住时不该发出"
         assert e._state.get("fined") is False, "被挡住的边沿不能被消费"
 
+    # -- 绝对速度阈值：不依赖 speedLimit 的替代判据 ---------------------
+    def _abs_level(self, kmh: float, **cfg) -> int:
+        e = _engine(damage_weight=0.0, a_overspeed=False, **cfg)
+        snap = FakeSnapshot(speed_kmh=kmh, speed_limit_kmh=0.0)
+        e.on_snapshot(snap, now=0.0)
+        for c in e.on_snapshot(snap, now=10.0):
+            if c.payload.get("strength_mode") == "permanent":
+                return c.payload["delta_pct"]
+        return 0
+
+    def test_abs_speed_works_without_speed_limit(self):
+        """核心价值：限速读不到时（恒为 0）依然能按车速触发。"""
+        assert self._abs_level(150.0) > 0
+
+    def test_abs_speed_silent_below_threshold(self):
+        assert self._abs_level(90.0) == 0
+
+    def test_abs_speed_scales_between_thresholds(self):
+        low = self._abs_level(105.0)
+        mid = self._abs_level(120.0)
+        high = self._abs_level(140.0)
+        assert 0 < low < mid < high
+
+    def test_abs_speed_caps_at_max(self):
+        at_max = self._abs_level(140.0)
+        beyond = self._abs_level(200.0)
+        assert at_max == beyond, "超过满档速度不该无限增长"
+
+    def test_abs_speed_respects_min_max_config(self):
+        e = _engine(a_abs_speed=True, a_overspeed=False, damage_weight=0.0,
+                    abs_speed_slow_kmh=60.0, abs_speed_fast_kmh=80.0,
+                    abs_speed_min_pct=5.0, abs_speed_max_pct=15.0)
+        snap = FakeSnapshot(speed_kmh=80.0, speed_limit_kmh=0.0)
+        e.on_snapshot(snap, now=0.0)
+        for c in e.on_snapshot(snap, now=10.0):
+            if c.payload.get("strength_mode") == "permanent":
+                assert c.payload["delta_pct"] == 15
+                return
+        raise AssertionError("应触发绝对速度阈值")
+
+    def test_abs_speed_can_be_disabled(self):
+        assert self._abs_level(200.0, a_abs_speed=False) == 0
+
+    def test_abs_speed_label_is_readable(self):
+        e = _engine(a_abs_speed=True, a_overspeed=False, damage_weight=0.0)
+        snap = FakeSnapshot(speed_kmh=130.0, speed_limit_kmh=0.0)
+        e.on_snapshot(snap, now=0.0)
+        cmds = e.on_snapshot(snap, now=10.0)
+        perms = [c for c in cmds if c.payload.get("strength_mode") == "permanent"]
+        assert perms and "速度" in perms[0].payload["label"]
+
+    def test_abs_speed_and_overspeed_stack(self):
+        """两个判据独立，同时命中时强度叠加。"""
+        both = _engine(a_abs_speed=True, a_overspeed=True, damage_weight=0.0,
+                       overspeed_fallback_kmh=90.0)
+        snap = FakeSnapshot(speed_kmh=140.0, speed_limit_kmh=0.0)
+        both.on_snapshot(snap, now=0.0)
+        cmds = both.on_snapshot(snap, now=10.0)
+        perms = [c.payload for c in cmds if c.payload.get("strength_mode") == "permanent"]
+        assert perms and perms[0]["delta_pct"] > 0
+
+    def test_bad_abs_speed_config_is_normalised(self):
+        """fast <= slow 时要自动修正，避免除零/反向。"""
+        s = Settings.from_config({"abs_speed_slow_kmh": 120.0,
+                                  "abs_speed_fast_kmh": 100.0})
+        assert s.abs_speed_fast_kmh > s.abs_speed_slow_kmh
+
+    def test_abs_speed_pct_order_fixed(self):
+        s = Settings.from_config({"abs_speed_min_pct": 40, "abs_speed_max_pct": 10})
+        assert s.abs_speed_max_pct >= s.abs_speed_min_pct
+
     def test_sustained_strength_has_readable_label(self):
         """持续强度要带上原因，用户才知道为什么在电。"""
         e = _engine()
@@ -524,7 +599,12 @@ class TestPerSignalTogglesD:
     """方案 D 的每个信号都能单独关，关掉后该信号不再贡献强度。"""
 
     def _target(self, **flags) -> int:
-        """跑两帧拿 baseline 目标值（用满权重方便比较）。"""
+        """跑两帧拿 baseline 目标值（用满权重方便比较）。
+
+        关掉绝对速度阈值：这组测试只验证 D 的磨损贡献，
+        120 km/h 的车速会额外触发速度阈值，污染断言。
+        """
+        flags.setdefault("a_abs_speed", False)
         e = _engine(damage_weight=1.0, **flags)
         snap = FakeSnapshot(wear_engine=1.0, wear_transmission=1.0,
                             wear_chassis=1.0, wear_wheels=1.0,

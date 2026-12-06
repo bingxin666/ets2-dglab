@@ -81,6 +81,12 @@ class Settings:
     a_rollover: bool = True
     a_airborne: bool = True
     a_overspeed: bool = True
+    # 绝对速度阈值 —— 不依赖 speedLimit，靠纯车速判定。
+    a_abs_speed: bool = True
+    abs_speed_slow_kmh: float = 100.0     # 超过这个速度开始
+    abs_speed_fast_kmh: float = 140.0     # 到这里达到满档
+    abs_speed_min_pct: float = 10.0       # 刚超过 slow 时的强度
+    abs_speed_max_pct: float = 30.0       # 到达 fast 时的强度
     a_fined: bool = True
     a_cargo_damage: bool = True
     a_job_cancelled: bool = True
@@ -159,6 +165,15 @@ class Settings:
         s.base_step_min = _clamp(s.base_step_min, 1, 50)
         s.overspeed_tolerance_kmh = _clamp(s.overspeed_tolerance_kmh, 0.0, 20.0)
         s.overspeed_fallback_kmh = _clamp(s.overspeed_fallback_kmh, 0.0, 200.0)
+        s.abs_speed_slow_kmh = _clamp(s.abs_speed_slow_kmh, 0.0, 300.0)
+        s.abs_speed_fast_kmh = _clamp(s.abs_speed_fast_kmh, 0.0, 300.0)
+        # fast 必须大于 slow，否则线性插值会除零/反向
+        if s.abs_speed_fast_kmh <= s.abs_speed_slow_kmh:
+            s.abs_speed_fast_kmh = s.abs_speed_slow_kmh + 1.0
+        s.abs_speed_min_pct = _clamp(s.abs_speed_min_pct, 0.0, 100.0)
+        s.abs_speed_max_pct = _clamp(s.abs_speed_max_pct, 0.0, 100.0)
+        if s.abs_speed_max_pct < s.abs_speed_min_pct:
+            s.abs_speed_max_pct = s.abs_speed_min_pct
         s.damage_weight = _clamp(s.damage_weight, 0.0, 1.0)
         for name in ("w_engine", "w_transmission", "w_chassis", "w_wheels",
                      "w_cargo", "w_trailer_cargo", "w_brake_heat",
@@ -488,6 +503,23 @@ class SchemeEngine:
         # 注意：ETS2 的 speedLimit 在某些路段会是 0（无标志/刚切路段），
         # 这时无法判定超速。这不是 bug，但必须**可诊断** ——
         # 由 _reach_reason() 回报「有限速数据」与否，日志里能看出来。
+        # 绝对速度阈值：不依赖 speedLimit，靠纯车速判定。
+        #
+        # 为什么需要它：ETS2 1.62 的 ``truck.navigation.speed.limit``
+        # 实测恒为 0（官方 SDK 定义为「Route Advisor speed limit 选项状态」，
+        # 而该通道在新版路线顾问下不回传数据）。SDK 没有任何替代通道，
+        # 所以「相对限速的超速」在大半个版本上是被动失效的。
+        # 绝对阈值绕开这个依赖，只要车在跑就能生效。
+        if s.a_abs_speed:
+            speed = _f(snap, "speed_kmh")
+            slow = s.abs_speed_slow_kmh
+            if slow > 1.0 and speed > slow:
+                # 从 slow 到 fast 之间线性爬升到满档
+                span = max(s.abs_speed_fast_kmh - slow, 1e-6)
+                t = _clamp((speed - slow) / span, 0.0, 1.0)
+                reach += s.abs_speed_min_pct + (s.abs_speed_max_pct -
+                                                s.abs_speed_min_pct) * t
+
         if s.a_overspeed:
             limit = _resolve_speed_limit(snap, s)
             speed = _f(snap, "speed_kmh")
@@ -519,7 +551,15 @@ class SchemeEngine:
         """给持续强度起个能看懂的名字，用在高强度事件音效与日志里。"""
         s = self.settings
         parts = []
-        limit = _f(snap, "speed_limit_kmh")
+
+        # 绝对速度阈值（与 _sustained_reach 保持同一判据）
+        if s.a_abs_speed:
+            speed = _f(snap, "speed_kmh")
+            slow = s.abs_speed_slow_kmh
+            if slow > 1.0 and speed > slow:
+                parts.append(f"速度 {speed:.0f}")
+
+        limit = _resolve_speed_limit(snap, s)
         if s.a_overspeed and limit > 1.0:
             over = _f(snap, "speed_kmh") - limit - s.overspeed_tolerance_kmh
             if over > 0:
