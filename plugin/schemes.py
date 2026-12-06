@@ -27,6 +27,11 @@ from typing import Any, Iterable
 # 调参常量（都是"安全上限"性质，面板里只能往小调）
 # ---------------------------------------------------------------------------
 
+#: 超速判定的速度容差（km/h）。
+#: 遥测里的 speed / speedLimit 都是浮点，定速巡航卡在限速线上时会
+#: 在临界值附近抖动。容差太小会连续触发，所以留 0.5 km/h。
+OVERSPEED_TOLERANCE_KMH = 0.5
+
 #: 每个事件 key 的冷却时长（秒）。防止同一件事连续刷屏。
 DEFAULT_EVENT_COOLDOWN: dict[str, float] = {
     "crash": 2.0,
@@ -75,7 +80,7 @@ class Settings:
     crash_threshold: float = 8.0        # m/s^2，纵向冲击
     crash_max_delta: int = 35
     lateral_threshold: float = 5.0      # m/s^2，横向冲击（翻车判据）
-    overspeed_ratio: float = 1.15       # 超限速 15%
+    overspeed_tolerance_kmh: float = OVERSPEED_TOLERANCE_KMH  # 超限速多少 km/h 才算
     overspeed_hold_s: float = 2.0
     fine_delta_small: int = 15
     fine_delta_large: int = 45
@@ -120,6 +125,7 @@ class Settings:
         s.min_interval_s = _clamp(s.min_interval_s, 0.2, 30.0)
         s.base_throttle_s = _clamp(s.base_throttle_s, 0.5, 60.0)
         s.base_step_min = _clamp(s.base_step_min, 1, 50)
+        s.overspeed_tolerance_kmh = _clamp(s.overspeed_tolerance_kmh, 0.0, 20.0)
         s.damage_weight = _clamp(s.damage_weight, 0.0, 1.0)
         if s.tone == "always_on":
             s.damage_weight = 1.0
@@ -273,18 +279,25 @@ class SchemeEngine:
                     now=now,
                 )
 
-        # 5) 超速：超限速比例，且要持续一段时间才算
+        # 5) 超速：只要实际速度超过限速（哪怕是 0.1 km/h）就算
+        #
+        # 判定用绝对 km/h 差，不用比例 —— 限速 80 时超 1 km/h 触发，
+        # 限速 20 时也超 1 km/h 触发，不因低速路而变得迟钝。
+        # 加 0.5 km/h 的容差是防抖：遥测本身有量化噪声，
+        # 定速巡航压在限速线上时会在临界值来回跳，否则会连续触发。
         limit = _f(snap, "speed_limit_kmh")
-        if limit > 1.0 and speed_kmh > limit * s.overspeed_ratio:
+        if limit > 1.0 and speed_kmh > limit + s.overspeed_tolerance_kmh:
             if self._overspeed_since is None:
                 self._overspeed_since = now
             held = now - self._overspeed_since
             if held >= s.overspeed_hold_s and self._cooldown_ok("overspeed", now):
-                over = (speed_kmh / limit) - 1.0
-                t = _clamp(over / 0.5, 0.0, 1.0)
+                over_kmh = speed_kmh - limit
+                # 超得越多越强：0 km/h -> 12%，25 km/h 以上 -> 20%
+                t = _clamp(over_kmh / 25.0, 0.0, 1.0)
                 out += self._fire(
                     "overspeed", 12 + 8 * t, 0.6, s.preset_impact,
-                    label="超速", name=f"{speed_kmh:.0f} / 限 {limit:.0f} km/h",
+                    label="超速",
+                    name=f"{speed_kmh:.1f} / 限 {limit:.0f} km/h（超 {over_kmh:.1f}）",
                     now=now,
                 )
         else:

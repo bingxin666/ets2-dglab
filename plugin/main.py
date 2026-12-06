@@ -121,6 +121,11 @@ class Plugin:
         self._device: dict = {}
         self._superseded_warned = False
 
+        # 边沿检测的上一状态，用于「只在变化时写日志」
+        self._last_tele_ok: bool | None = None
+        self._last_paused: bool = False
+        self._last_on_job: bool = False
+
     # -- 生命周期 ---------------------------------------------------------
     def request_stop(self, reason: str = "") -> None:
         self._stop = True
@@ -197,12 +202,54 @@ class Plugin:
                 self._last_snapshot_ok_at = now
 
         if snap is not None:
+            self._log_transitions(snap, now)
             for cmd in self.engine.on_snapshot(snap, now):
                 self._dispatch(cmd)
 
         if now - self._last_status_at >= STATUS_INTERVAL_S:
             self._last_status_at = now
             self._publish_status(snap, now)
+
+    def _log_transitions(self, snap, now: float) -> None:
+        """只在状态**变化**时写日志，不刷屏。
+
+        这样你在 DGHub 面板看到的是「进任务了 / 出任务了 / 遥测断了」
+        这种有意义的节点，而不是每秒一条心跳。
+
+        dry-run 时也要走一遍 —— 调试期正是最需要看到这些状态的时候，
+        ``log()`` 自己会把消息落到 stderr。
+        """
+        # 遥测可用性翻转
+        tele_ok = bool(getattr(snap, "ok", False))
+        if tele_ok != self._last_tele_ok:
+            self._last_tele_ok = tele_ok
+            if tele_ok:
+                brand = getattr(snap, "truck_brand", "") or "未知车型"
+                self.log("info", f"遥测已连通：{brand}")
+            else:
+                err = getattr(self.reader, "last_error", "") if self.reader else ""
+                self.log("warning", f"遥测断开{('：' + err) if err else ''}")
+
+        if not tele_ok:
+            return
+
+        # 暂停（菜单 / ESC）
+        paused = bool(getattr(snap, "paused", False))
+        if paused != self._last_paused:
+            self._last_paused = paused
+            self.log("info", "游戏已暂停，强度归零" if paused else "游戏已恢复")
+
+        # 任务状态
+        on_job = bool(getattr(snap, "on_job", False))
+        if on_job != self._last_on_job:
+            self._last_on_job = on_job
+            if on_job:
+                src = getattr(snap, "city_src", "") or "?"
+                dst = getattr(snap, "city_dst", "") or "?"
+                cargo = getattr(snap, "cargo_name", "") or "货物"
+                self.log("info", f"接单：{src} → {dst}（{cargo}）")
+            else:
+                self.log("info", "已离开任务，强度归零")
 
     def _dispatch(self, cmd: Command) -> None:
         payload = cmd.payload
@@ -214,9 +261,26 @@ class Plugin:
             self._sent += 1
             self._recent.append(str(payload.get("label") or cmd.key))
             del self._recent[:-5]
+            self._log_command(payload)
         elif not self._superseded_warned:
             self._superseded_warned = True
             self.log("warning", "指令被客户端护栏拦下，检查字段是否越界")
+
+    def _log_command(self, payload: dict) -> None:
+        """把每条真正发出的电击指令写进 DGHub 日志面板。
+
+        只记 rollback（瞬时电击），不记 permanent baseline 更新 ——
+        后者每 2 秒就可能刷一条，会把面板淹没。
+        """
+        if payload.get("strength_mode") != "rollback":
+            return
+        label = payload.get("label") or "未知"
+        delta = payload.get("delta_pct", 0)
+        dur = payload.get("duration_s", 0)
+        ch = payload.get("channel", "both")
+        preset = payload.get("preset")
+        extra = f" 波形={preset}" if preset else ""
+        self.log("info", f"⚡ {label} +{delta}% {dur:g}s ch={ch}{extra}")
 
     # -- 服务端消息 -------------------------------------------------------
     def _on_message(self, msg: dict) -> None:

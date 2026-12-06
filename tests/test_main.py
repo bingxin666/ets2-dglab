@@ -195,6 +195,102 @@ class TestStatusPublishing:
 # --------------------------------------------------------------------------
 # 主循环 / 分发
 # --------------------------------------------------------------------------
+class TestEventLogging:
+    """用户在 DGHub 面板里要能看到「发生了什么」，这是核心可用性。"""
+
+    def _plugin(self):
+        c = CapturingClient()
+        p = M.Plugin(SchemeEngine(Settings()), None, c)
+        return p, c
+
+    def _logs(self, c) -> list[str]:
+        return [m["message"] for m in c.sent if m.get("op") == "log"]
+
+    def test_rollback_command_is_logged(self):
+        p, c = self._plugin()
+        p._dispatch(Command(payload={
+            "op": "trigger", "action": "strength", "delta_pct": 35,
+            "strength_mode": "rollback", "duration_s": 0.8,
+            "channel": "both", "label": "碰撞",
+        }))
+        logs = self._logs(c)
+        assert any("碰撞" in m and "35" in m for m in logs), logs
+
+    def test_permanent_baseline_is_not_logged(self):
+        """持续强度每 2 秒就更新，记进日志会淹没面板。"""
+        p, c = self._plugin()
+        p._dispatch(Command(payload={
+            "op": "trigger", "action": "strength", "delta_pct": 3,
+            "strength_mode": "permanent", "duration_s": 0.0,
+            "channel": "both", "label": "车况",
+        }, key="baseline"))
+        assert self._logs(c) == []
+
+    def test_log_includes_duration_and_channel(self):
+        p, c = self._plugin()
+        p._dispatch(Command(payload={
+            "op": "trigger", "action": "strength", "delta_pct": 20,
+            "strength_mode": "rollback", "duration_s": 1.5,
+            "channel": "a", "label": "罚款",
+        }))
+        msg = [m for m in self._logs(c) if "罚款" in m][0]
+        assert "1.5s" in msg and "ch=a" in msg
+
+    def test_log_includes_preset_when_present(self):
+        p, c = self._plugin()
+        p._dispatch(Command(payload={
+            "op": "trigger", "action": "both", "delta_pct": 20,
+            "strength_mode": "rollback", "duration_s": 1.0,
+            "channel": "both", "label": "翻车", "preset": "心跳",
+        }))
+        msg = [m for m in self._logs(c) if "翻车" in m][0]
+        assert "心跳" in msg
+
+    def test_on_job_transition_logged_once(self):
+        p, c = self._plugin()
+        p._log_transitions(Snap(on_job=True), 1.0)
+        p._log_transitions(Snap(on_job=True), 2.0)   # 没变化
+        logs = [m for m in self._logs(c) if "接单" in m]
+        assert len(logs) == 1, logs
+
+    def test_leaving_job_logged(self):
+        p, c = self._plugin()
+        p._log_transitions(Snap(on_job=True), 1.0)
+        p._log_transitions(Snap(on_job=False), 2.0)
+        assert any("离开任务" in m for m in self._logs(c))
+
+    def test_paused_transition_logged(self):
+        p, c = self._plugin()
+        p._log_transitions(Snap(paused=False), 1.0)
+        p._log_transitions(Snap(paused=True), 2.0)
+        assert any("暂停" in m for m in self._logs(c))
+
+    def test_telemetry_lost_logged(self):
+        p, c = self._plugin()
+        p._log_transitions(Snap(ok=True), 1.0)
+        p._log_transitions(Snap(ok=False), 2.0)
+        assert any("遥测断开" in m for m in self._logs(c))
+
+    def test_telemetry_reconnect_logged(self):
+        p, c = self._plugin()
+        p._log_transitions(Snap(ok=True), 1.0)
+        p._log_transitions(Snap(ok=False), 2.0)
+        p._log_transitions(Snap(ok=True), 3.0)
+        assert any("遥测已连通" in m for m in self._logs(c))
+
+    def test_no_log_spam_when_stable(self):
+        """稳定运行 100 帧，日志条数应该很少。"""
+        p, c = self._plugin()
+        for i in range(100):
+            p._log_transitions(Snap(on_job=True), float(i))
+        assert len(self._logs(c)) <= 2, self._logs(c)
+
+    def test_dry_run_logs_to_stderr_not_network(self, capsys):
+        p = M.Plugin(SchemeEngine(Settings()), None, None, dry_run=True)
+        p._log_transitions(Snap(on_job=True), 1.0)
+        assert "接单" in capsys.readouterr().err
+
+
 class TestDispatch:
     def test_dispatch_forwards_payload(self):
         c = CapturingClient()

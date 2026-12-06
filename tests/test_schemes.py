@@ -193,7 +193,57 @@ class TestSchemeA:
             e.on_snapshot(snap, now=10.0)
             return e.on_snapshot(snap, now=13.0)[0].payload["delta_pct"]
 
-        assert delta(120.0) > delta(95.0)
+        assert delta(120.0) > delta(85.0)
+
+    # -- 超速阈值：只要超过限速就触发（用户要求）-------------------------
+    def test_overspeed_fires_on_just_over_limit(self):
+        """超 0% —— 只要比限速快一点点就触发，不需要超 15%。"""
+        e = _engine()
+        snap = FakeSnapshot(speed_kmh=81.0, speed_limit_kmh=80.0)   # 超 1 km/h
+        e.on_snapshot(snap, now=10.0)
+        cmds = e.on_snapshot(snap, now=13.0)
+        assert cmds and cmds[0].payload["label"] == "超速"
+
+    def test_overspeed_at_exact_limit_does_not_fire(self):
+        """正好等于限速不算超速。"""
+        e = _engine()
+        snap = FakeSnapshot(speed_kmh=80.0, speed_limit_kmh=80.0)
+        e.on_snapshot(snap, now=10.0)
+        assert e.on_snapshot(snap, now=13.0) == []
+
+    def test_overspeed_below_limit_does_not_fire(self):
+        e = _engine()
+        snap = FakeSnapshot(speed_kmh=79.0, speed_limit_kmh=80.0)
+        e.on_snapshot(snap, now=10.0)
+        assert e.on_snapshot(snap, now=13.0) == []
+
+    def test_overspeed_tolerance_configurable_to_zero(self):
+        """容差设 0：超 0.1 km/h 就触发。"""
+        e = _engine(overspeed_tolerance_kmh=0.0)
+        snap = FakeSnapshot(speed_kmh=80.1, speed_limit_kmh=80.0)
+        e.on_snapshot(snap, now=10.0)
+        assert e.on_snapshot(snap, now=13.0)
+
+    def test_overspeed_within_default_tolerance_is_quiet(self):
+        """默认 0.5 km/h 容差内不触发，避免定速巡航在临界线抖动连续电。"""
+        e = _engine()
+        snap = FakeSnapshot(speed_kmh=80.3, speed_limit_kmh=80.0)
+        e.on_snapshot(snap, now=10.0)
+        assert e.on_snapshot(snap, now=13.0) == []
+
+    def test_overspeed_is_absolute_not_ratio(self):
+        """低速路也灵敏：限速 20 超 2 km/h 就该触发（按比例 1.15 需要超 3）。"""
+        e = _engine()
+        snap = FakeSnapshot(speed_kmh=22.0, speed_limit_kmh=20.0)
+        e.on_snapshot(snap, now=10.0)
+        assert e.on_snapshot(snap, now=13.0)
+
+    def test_no_speed_limit_data_is_quiet(self):
+        """限速为 0（未采到）时不能把任何速度都判成超速。"""
+        e = _engine()
+        snap = FakeSnapshot(speed_kmh=200.0, speed_limit_kmh=0.0)
+        e.on_snapshot(snap, now=10.0)
+        assert e.on_snapshot(snap, now=13.0) == []
 
     def test_fined_edge_trigger_only_once(self):
         e = _engine()
