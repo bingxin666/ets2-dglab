@@ -8,7 +8,7 @@
 
 | 项 | 值 |
 |---|---|
-| 工作目录 | `E:\ets2-dglab` |
+| 工作目录 | 仓库根目录 |
 | ETS2 安装 | `D:\SteamLibrary\steamapps\common\Euro Truck Simulator 2` |
 | ETS2 版本 | 1.62.3.3（`bin/win_x64/eurotrucks2.exe`） |
 | ETS2 存档 | `%USERPROFILE%\Documents\Euro Truck Simulator 2` |
