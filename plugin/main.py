@@ -385,16 +385,19 @@ class Plugin:
         # 用户实测反馈「超速没触发」时，多半是这条路段的 speedLimit 为 0，
         # 这类问题没有可观测数据就没法自助排查。
         if snap is not None and self.engine.settings.a_overspeed:
-            limit = float(getattr(snap, "speed_limit_kmh", 0.0) or 0.0)
+            st = self.engine.settings
+            raw_limit = float(getattr(snap, "speed_limit_kmh", 0.0) or 0.0)
+            limit = raw_limit if raw_limit > 1.0 else float(st.overspeed_fallback_kmh)
             speed = float(getattr(snap, "speed_kmh", 0.0) or 0.0)
             if limit > 1.0:
-                over = speed - limit - self.engine.settings.overspeed_tolerance_kmh
+                over = speed - limit - st.overspeed_tolerance_kmh
+                src = "" if raw_limit > 1.0 else "（兜底）"
                 if over > 0:
-                    fields["overspeed"] = f"超 {over:.1f} km/h"
+                    fields["overspeed"] = f"超 {over:.1f} km/h{src}"
                 else:
-                    fields["overspeed"] = "未超速"
+                    fields["overspeed"] = f"未超速{src}"
             else:
-                fields["overspeed"] = "无限速数据"
+                fields["overspeed"] = "无限速数据（去游戏选项开启 Route Advisor 限速）"
         self.client.send({"op": "status", "fields": fields})
 
     # -- 日志 -------------------------------------------------------------

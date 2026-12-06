@@ -7,7 +7,7 @@
 
 设计要点（见 docs/CONTRACT.md 6.1）：
 
-- **持续强度**（D 的磨损基线 / always_on 背景）用 ``trigger`` + ``strength_mode="permanent"``
+- **持续强度**（D 的磨损基线）用 ``trigger`` + ``strength_mode="permanent"``
   推动 baseline。DGHub 文档里「节奏游戏血量越掉越强」就是这个用法。
   节流：步进 ≥ ``base_step_min`` 且间隔 ≥ ``base_throttle_s`` 才发，稳态时几乎零写盘。
 - **瞬时电击**（A 的事故/罚款/货损）用 ``trigger`` + ``strength_mode="rollback"``，
@@ -65,7 +65,6 @@ class Settings:
 
     # --- 基础 ---
     channel: str = "both"
-    tone: str = "conservative"          # conservative | always_on
     idle_strength: int = 0              # 0..100
     require_on_job: bool = True
 
@@ -91,6 +90,7 @@ class Settings:
     crash_max_delta: int = 35
     lateral_threshold: float = 5.0      # m/s^2，横向冲击（翻车判据）
     overspeed_tolerance_kmh: float = OVERSPEED_TOLERANCE_KMH  # 超限速多少 km/h 才算
+    overspeed_fallback_kmh: float = 0.0  # 读不到限速时的兜底值，0 = 不兜底
     overspeed_hold_s: float = 2.0
     fine_delta_small: int = 15
     fine_delta_large: int = 45
@@ -110,7 +110,7 @@ class Settings:
     d_wheels_off: bool = True
 
     # --- 方案 D：参数 ---
-    damage_weight: float = 0.6          # conservative 用 0.6，always_on 用 1.0
+    damage_weight: float = 0.6          # 损伤对持续强度的总体缩放
     damage_speed_floor: float = 0.3     # 静止时损伤强度衰减到 30%
 
     # --- 方案 D：各信号权重（0 = 关，等价于该信号开关关闭）---
@@ -152,21 +152,18 @@ class Settings:
             except (TypeError, ValueError):
                 pass  # 保留默认值
         s.channel = s.channel if s.channel in ("a", "b", "both") else "both"
-        s.tone = s.tone if s.tone in ("conservative", "always_on") else "conservative"
         s.idle_strength = _clamp(s.idle_strength, 0, 100)
         s.max_delta_pct = _clamp(s.max_delta_pct, 0, 100)
         s.min_interval_s = _clamp(s.min_interval_s, 0.2, 30.0)
         s.base_throttle_s = _clamp(s.base_throttle_s, 0.5, 60.0)
         s.base_step_min = _clamp(s.base_step_min, 1, 50)
         s.overspeed_tolerance_kmh = _clamp(s.overspeed_tolerance_kmh, 0.0, 20.0)
+        s.overspeed_fallback_kmh = _clamp(s.overspeed_fallback_kmh, 0.0, 200.0)
         s.damage_weight = _clamp(s.damage_weight, 0.0, 1.0)
         for name in ("w_engine", "w_transmission", "w_chassis", "w_wheels",
                      "w_cargo", "w_trailer_cargo", "w_brake_heat",
                      "w_air_pressure", "w_fuel", "w_wheels_off"):
             setattr(s, name, _clamp(getattr(s, name), 0.0, 100.0))
-        if s.tone == "always_on":
-            s.damage_weight = 1.0
-            s.idle_strength = max(s.idle_strength, 8)
         return s
 
 
@@ -231,7 +228,7 @@ class SchemeEngine:
         """热更新配置。若档位/通道/常驻强度变了，强制下一帧重发 baseline。"""
         old = self.settings
         self.settings = settings
-        if (old.channel != settings.channel or old.tone != settings.tone
+        if (old.channel != settings.channel
                 or old.idle_strength != settings.idle_strength):
             # -1 是不可能的目标强度，用来跳过「首帧不发」的判断，
             # 保证新档位在下一帧立刻生效，而不是再多等一帧
@@ -485,14 +482,14 @@ class SchemeEngine:
         reach = 0.0
 
         # 超速：这是**用户最需要即时感知**的违规，所以给得比损伤更狠。
-        # 之前给 12%~22%，在 always_on 的 50%+ 背景上几乎感觉不到，
+        # 之前给 12%~22%，在高磨损的 50%+ 背景上几乎感觉不到，
         # 用户实测反馈「超速没触发」。现在拉到 18%~32%，且不再被损伤稀释。
         #
         # 注意：ETS2 的 speedLimit 在某些路段会是 0（无标志/刚切路段），
         # 这时无法判定超速。这不是 bug，但必须**可诊断** ——
         # 由 _reach_reason() 回报「有限速数据」与否，日志里能看出来。
         if s.a_overspeed:
-            limit = _f(snap, "speed_limit_kmh")
+            limit = _resolve_speed_limit(snap, s)
             speed = _f(snap, "speed_kmh")
             if limit > 1.0:
                 over = speed - limit - s.overspeed_tolerance_kmh
@@ -640,7 +637,7 @@ class SchemeEngine:
     # -- 诊断 -------------------------------------------------------------
     def describe(self) -> str:
         s = self.settings
-        parts = [f"档位={s.tone}", f"通道={s.channel}", f"上限={s.max_delta_pct}%"]
+        parts = [f"通道={s.channel}", f"上限={s.max_delta_pct}%"]
         if self.settings.a_enabled:
             parts.append("A=开")
         if self.settings.d_enabled:
@@ -648,6 +645,22 @@ class SchemeEngine:
         if self._last_base_sent is not None:
             parts.append(f"基线={self._last_base_sent}%")
         return " ".join(parts)
+
+
+def _resolve_speed_limit(snap: Any, s: "Settings") -> float:
+    """取当前路段限速（km/h）。读不到时用配置的兜底值。
+
+    背景：ETS2 的 ``truck.navigation.speed.limit`` 通道由官方 SDK 定义为
+    「Route Advisor speed limit 选项的当前状态」。**选项关着时这个值恒为 0**，
+    哪怕路边有实体限速牌（那是纯视觉，不进遥测）。
+
+    所以读不到时给用户一个兜底值，否则超速功能在关闭路线顾问限速的存档上
+    完全失效，而且没有任何提示。
+    """
+    limit = _f(snap, "speed_limit_kmh")
+    if limit > 1.0:
+        return limit
+    return float(getattr(s, "overspeed_fallback_kmh", 0.0) or 0.0)
 
 
 def _f(snap: Any, name: str) -> float:

@@ -21,28 +21,11 @@
           "description": "A / B / 双通道。与 CS2 插件一致。"
         },
         {
-          "key": "tone",
-          "type": "select",
-          "label": "手感档位",
-          "default": "conservative",
-          "options": [
-            {
-              "value": "conservative",
-              "label": "少电但准（推荐）"
-            },
-            {
-              "value": "always_on",
-              "label": "一直有感觉"
-            }
-          ],
-          "description": "conservative：常驻 0%，只有明确事件才电。always_on：常驻 8% + 损伤权重拉满。"
-        },
-        {
           "key": "idle_strength",
           "type": "percent",
           "label": "常驻强度",
           "default": 0,
-          "description": "不在任务/暂停/菜单时不出电。always_on 下会被抬到至少 8%。"
+          "description": "不驾驶时（不在任务 / 暂停 / 菜单）一律不出电。平时保持 0 即可。"
         },
         {
           "key": "require_on_job",
@@ -217,6 +200,13 @@
           "description": "超限速多少才算超速。0 = 超一点点就触发。"
         },
         {
+          "key": "overspeed_fallback_kmh",
+          "type": "percent",
+          "label": "限速缺失时的假定限速",
+          "default": 0,
+          "description": "重要：ETS2 的限速遥测只在游戏选项「Route Advisor speed limit」开启时才有值（官方 SDK 明确注明）。关着的话读出来恒为 0，超速功能就完全失效。若你的路线顾问不显示限速，把这里设成你常跑的限速（如 80 或 90），插件会在读不到限速时用它兜底。设 0 = 不兜底（推荐先设 0，确认限速能读到再说）。"
+        },
+        {
           "key": "overspeed_hold_s",
           "type": "duration",
           "label": "超速持续时长",
@@ -259,7 +249,7 @@
           "min": 0.0,
           "max": 1.0,
           "step": 0.05,
-          "description": "0 = 不算损伤，1 = 满权重。always_on 强制 1。"
+          "description": "损伤对持续强度的总体缩放。0 = 完全不计损伤。"
         },
         {
           "key": "damage_speed_floor",

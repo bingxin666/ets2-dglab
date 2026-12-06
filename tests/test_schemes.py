@@ -67,23 +67,21 @@ class TestSettings:
         s = Settings()
         assert s.idle_strength == 0
         assert s.require_on_job is True
-        assert s.tone == "conservative"
         assert s.channel == "both"
+        assert s.max_delta_pct == 40
 
     def test_unknown_keys_ignored(self):
         s = Settings.from_config({"nope": 1, "channel": "a"})
         assert s.channel == "a"
 
     def test_bad_values_fall_back(self):
-        s = Settings.from_config({"channel": "z", "tone": "wat", "idle_strength": 999})
+        s = Settings.from_config({"channel": "z", "idle_strength": 999})
         assert s.channel == "both"
-        assert s.tone == "conservative"
         assert s.idle_strength == 100  # 钳制，不是回落
 
-    def test_always_on_raises_floor(self):
-        s = Settings.from_config({"tone": "always_on"})
-        assert s.idle_strength >= 8
-        assert s.damage_weight == 1.0
+    def test_damage_weight_clamped(self):
+        assert Settings.from_config({"damage_weight": 5.0}).damage_weight == 1.0
+        assert Settings.from_config({"damage_weight": -1}).damage_weight == 0.0
 
     def test_max_delta_clamped(self):
         assert Settings.from_config({"max_delta_pct": 500}).max_delta_pct == 100
@@ -234,6 +232,33 @@ class TestSchemeA:
         """容差内不抬强度。"""
         e = _engine(damage_weight=0.0, overspeed_tolerance_kmh=0.5)
         snap = FakeSnapshot(speed_kmh=80.3, speed_limit_kmh=80.0)
+        e.on_snapshot(snap, now=0.0)
+        assert e.on_snapshot(snap, now=10.0) == []
+
+    def test_fallback_limit_used_when_missing(self):
+        """读不到限速时用兜底值 —— 这是官方 SDK 限制的补救。"""
+        e = _engine(damage_weight=0.0, overspeed_fallback_kmh=90.0)
+        snap = FakeSnapshot(speed_kmh=100.0, speed_limit_kmh=0.0)
+        e.on_snapshot(snap, now=0.0)
+        cmds = e.on_snapshot(snap, now=10.0)
+        perms = [c.payload for c in cmds if c.payload.get("strength_mode") == "permanent"]
+        assert perms, "有兜底限速时应判定超速"
+        assert perms[0]["delta_pct"] > 0
+
+    def test_real_limit_overrides_fallback(self):
+        """读到真实限速时优先用它，不用兜底。"""
+        e = _engine(damage_weight=0.0, overspeed_fallback_kmh=90.0)
+        # 实跑 85：真实限速 80 -> 超速；若误用兜底 90 则不超
+        snap = FakeSnapshot(speed_kmh=85.0, speed_limit_kmh=80.0)
+        e.on_snapshot(snap, now=0.0)
+        cmds = e.on_snapshot(snap, now=10.0)
+        perms = [c.payload for c in cmds if c.payload.get("strength_mode") == "permanent"]
+        assert perms, "应使用真实限速 80 判定为超速"
+
+    def test_fallback_zero_means_disabled(self):
+        """兜底设 0 时，无真实限速就不判定超速。"""
+        e = _engine(damage_weight=0.0, overspeed_fallback_kmh=0.0)
+        snap = FakeSnapshot(speed_kmh=200.0, speed_limit_kmh=0.0)
         e.on_snapshot(snap, now=0.0)
         assert e.on_snapshot(snap, now=10.0) == []
 
@@ -801,14 +826,13 @@ class TestHotReload:
         p = e.on_snapshot(FakeSnapshot(accel_long=20.0), now=5.0)[0].payload
         assert p["channel"] == "b"
 
-    def test_tone_change_forces_baseline_resend(self):
+    def test_idle_change_forces_baseline_resend(self):
         e = _engine()
         e.on_snapshot(FakeSnapshot(wear_engine=0.5), now=0.0)
         e.on_snapshot(FakeSnapshot(wear_engine=0.5), now=10.0)
-        e.update_settings(Settings.from_config({"tone": "always_on"}))
-        worn = FakeSnapshot(wear_engine=0.5)
-        cmds = e.on_snapshot(worn, now=20.0)
-        assert cmds, "换档位后应重新推送 baseline"
+        e.update_settings(Settings.from_config({"idle_strength": 15}))
+        cmds = e.on_snapshot(FakeSnapshot(wear_engine=0.5), now=20.0)
+        assert cmds, "改常驻强度后应重新推送 baseline"
 
     def test_snapshot_settings_roundtrip(self):
         e = _engine(channel="a", max_delta_pct=30)

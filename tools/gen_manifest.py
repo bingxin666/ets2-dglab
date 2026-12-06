@@ -44,14 +44,8 @@ def _dur(key, label, default, desc="") -> dict:
 BASIC = [
     {"key": "channel", "type": "channel", "label": "输出通道", "default": "both",
      "description": "A / B / 双通道。与 CS2 插件一致。"},
-    {"key": "tone", "type": "select", "label": "手感档位", "default": "conservative",
-     "options": [
-         {"value": "conservative", "label": "少电但准（推荐）"},
-         {"value": "always_on", "label": "一直有感觉"},
-     ],
-     "description": "conservative：常驻 0%，只有明确事件才电。always_on：常驻 8% + 损伤权重拉满。"},
     _pct("idle_strength", "常驻强度", 0,
-         "不在任务/暂停/菜单时不出电。always_on 下会被抬到至少 8%。"),
+         "不驾驶时（不在任务 / 暂停 / 菜单）一律不出电。平时保持 0 即可。"),
     _bool("require_on_job", "只在任务中生效", True,
           "关掉后自由漫游也会电，不建议。"),
 ]
@@ -134,6 +128,12 @@ def build_schema() -> list[dict]:
              "横向冲击超过它，且着地轮 ≤4，才算翻车。"),
         _num("overspeed_tolerance_kmh", "超速容差（km/h）", 0.5, 0.0, 20.0, 0.1,
              "超限速多少才算超速。0 = 超一点点就触发。"),
+        _pct("overspeed_fallback_kmh", "限速缺失时的假定限速", 0,
+             "重要：ETS2 的限速遥测只在游戏选项「Route Advisor speed limit」"
+             "开启时才有值（官方 SDK 明确注明）。关着的话读出来恒为 0，"
+             "超速功能就完全失效。若你的路线顾问不显示限速，把这里设成"
+             "你常跑的限速（如 80 或 90），插件会在读不到限速时用它兜底。"
+             "设 0 = 不兜底（推荐先设 0，确认限速能读到再说）。"),
         _dur("overspeed_hold_s", "超速持续时长", 2.0, "超这么久才触发，防抖。"),
         _pct("fine_delta_small", "小额罚款强度", 15),
         _pct("fine_delta_large", "大额罚款强度", 45),
@@ -141,7 +141,7 @@ def build_schema() -> list[dict]:
         _pct("cargo_damage_scale", "货损最大强度", 25,
              "每 1% 货损 → +1%，封顶这个值。"),
         _num("damage_weight", "损伤总权重", 0.6, 0.0, 1.0, 0.05,
-             "0 = 不算损伤，1 = 满权重。always_on 强制 1。"),
+             "损伤对持续强度的总体缩放。0 = 完全不计损伤。"),
         _num("damage_speed_floor", "静止衰减系数", 0.3, 0.0, 1.0, 0.05,
              "停车时损伤强度衰减到这个比例。"),
     ]

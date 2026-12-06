@@ -190,8 +190,10 @@ class TestStatusPublishing:
         p = M.Plugin(SchemeEngine(Settings()), None, c)
         p._last_snapshot_ok_at = 100.0
         p._publish_status(Snap(speed_kmh=95.0), 100.5)
-        # Snap 的 speed_limit_kmh 默认 0 -> 应报「无限速数据」
-        assert c.sent[0]["fields"]["overspeed"] == "无限速数据"
+        # Snap 的 speed_limit_kmh 默认 0 -> 应提示去开游戏选项
+        got = c.sent[0]["fields"]["overspeed"]
+        assert got.startswith("无限速数据"), got
+        assert "Route Advisor" in got
 
     def test_overspeed_diagnostics_with_limit(self):
         c = CapturingClient()
