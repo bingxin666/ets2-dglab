@@ -766,20 +766,62 @@ def test_read_returns_fresh_object_each_time(sim: SimTelemetry):
 # ==========================================================================
 
 
-def test_ok_requires_sdk_active(sim: SimTelemetry):
-    """CONTRACT：ok = 共享内存可读且 sdkActive。"""
+def test_ok_requires_sdk_active_when_stamp_static(sim: SimTelemetry):
+    """``sdkActive=0`` 且时间戳不动 -> 判定为无效（静止的僵尸映射）。"""
     sim.zero()
-    sim.write({"sdkActive": 0, "speed": 25.0, "gear": 4})
-    snap = TelemetryReader().read()
-    assert snap.ok is False           # sdkActive=0 -> 不 ok
+    sim.write({"sdkActive": 0, "speed": 25.0, "gear": 4, "time": 777})
+    reader = TelemetryReader()
+    # 连续两次时间戳相同（不动），不该被提升为 ok
+    assert reader.read().ok is False
+    assert reader.read().ok is False
+    snap = reader.read()
     assert snap.speed_kmh == pytest.approx(90.0)  # 其它字段照常解析
     assert snap.gear == 4
+
+
+def test_ok_promoted_when_stamp_advances_but_sdk_active_is_zero(sim: SimTelemetry):
+    """实测某些 DLL 构建在正常刷数据时 ``sdkActive`` 恒为 0。
+
+    真实场景（ETS2 1.62 + scs-telemetry v1.12.1）：数据全在刷新、
+    ``time`` 每秒递增，但 ``sdkActive`` / ``rev`` / ``game`` 一直是 0。
+    只认标志位会让插件永远连不上，所以时间戳推进时必须能认。
+    """
+    sim.zero()
+    sim.write({"sdkActive": 0, "speed": 20.0, "gear": 6, "time": 1000})
+    reader = TelemetryReader()
+    assert reader.read().ok is False          # 首帧只记录基准
+
+    sim.write({"time": 2000})                 # 时间戳前进
+    snap = reader.read()
+    assert snap.ok is True
+    assert snap.speed_kmh == pytest.approx(72.0)
+    assert snap.gear == 6
+
+
+def test_stamp_frozen_again_drops_back_to_not_ok(sim: SimTelemetry):
+    """数据停住后要能回到 not-ok，不能一次提升就永远有效。"""
+    sim.zero()
+    sim.write({"sdkActive": 0, "time": 1000})
+    reader = TelemetryReader()
+    reader.read()                              # 基准
+    sim.write({"time": 2000})
+    assert reader.read().ok is True            # 在动 -> ok
+    assert reader.read().ok is False           # 停在 2000 -> 不 ok
 
 
 def test_sdk_active_true_means_ok(sim: SimTelemetry):
     sim.zero()
     sim.write({"sdkActive": 1})
     assert TelemetryReader().read().ok is True
+
+
+def test_sdk_active_wins_over_static_stamp(sim: SimTelemetry):
+    """sdkActive=1 时即使时间戳没动也认为是 ok（最可信信号）。"""
+    sim.zero()
+    sim.write({"sdkActive": 1, "time": 42})
+    reader = TelemetryReader()
+    assert reader.read().ok is True
+    assert reader.read().ok is True
 
 
 def test_paused_does_not_change_ok(sim: SimTelemetry):
@@ -974,7 +1016,10 @@ def test_probe_cli_json_once_against_real_mapping(capsys):
     import json
 
     probe = _load_probe()
-    with SimTelemetry(REAL_MAP) as sim:
+    # 用独立映射名：真实游戏可能正在写 Local\SCSTelemetry，
+    # 共用一个名字会让断言读到游戏数据（实测会这样）。
+    map_name = "Local\\SCSTelemetry__probe_json__"
+    with SimTelemetry(map_name) as sim:
         sim.zero()
         sim.write({
             "sdkActive": 1, "game": 1, "version_major": 1, "version_minor": 62,
@@ -984,7 +1029,7 @@ def test_probe_cli_json_once_against_real_mapping(capsys):
             "trailer[0].cargoDamage": 0.125, "truck_wheelOnGround": [True] * 6,
         })
         try:
-            assert probe.main(["--once", "--json"]) == 0
+            assert probe.main(["--once", "--json", "--map-name", map_name]) == 0
         finally:
             sim.zero()
     payload = json.loads(capsys.readouterr().out.strip())
@@ -1001,11 +1046,12 @@ def test_probe_cli_json_once_against_real_mapping(capsys):
 
 def test_probe_cli_table_once_against_real_mapping(capsys):
     probe = _load_probe()
-    with SimTelemetry(REAL_MAP) as sim:
+    map_name = "Local\\SCSTelemetry__probe_table__"
+    with SimTelemetry(map_name) as sim:
         sim.zero()
         sim.write({"sdkActive": 1, "speed": 10.0, "gear": 3})
         try:
-            assert probe.main(["--once"]) == 0
+            assert probe.main(["--once", "--map-name", map_name]) == 0
         finally:
             sim.zero()
     out = capsys.readouterr().out
@@ -1022,13 +1068,15 @@ def test_probe_cli_missing_mapping_exits_1(capsys):
 
 
 def test_probe_cli_sdk_inactive_exits_1(capsys):
-    """映射在但 sdkActive=0（游戏在菜单/没进驾驶）时应退出 1 并给出提示。"""
+    """映射在但 sdkActive=0 且时间戳不动（僵尸映射）时应退出 1 并提示。"""
     probe = _load_probe()
-    with SimTelemetry(REAL_MAP) as sim:
+    map_name = "Local\\SCSTelemetry__probe_inactive__"
+    with SimTelemetry(map_name) as sim:
         sim.zero()
-        sim.write({"sdkActive": 0, "paused": 1})
+        # time 固定不动，模拟 DLL 没在写
+        sim.write({"sdkActive": 0, "paused": 1, "time": 12345})
         try:
-            assert probe.main(["--once", "--json"]) == 1
+            assert probe.main(["--once", "--json", "--map-name", map_name]) == 1
         finally:
             sim.zero()
     assert '"ok": false' in capsys.readouterr().out

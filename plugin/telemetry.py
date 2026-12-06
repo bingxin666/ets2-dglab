@@ -619,7 +619,8 @@ class TelemetryReader(object):
     read() 永不抛异常：任何错误都返回 ``ok=False`` 的完整 Snapshot。
     """
 
-    __slots__ = ("map_name", "size", "source", "_handle", "_ptr", "_last_error")
+    __slots__ = ("map_name", "size", "source", "_handle", "_ptr", "_last_error",
+                 "_last_stamp")
 
     def __init__(
         self,
@@ -633,6 +634,8 @@ class TelemetryReader(object):
         self._handle = None
         self._ptr = None
         self._last_error = ""
+        #: 上一次读到的 ``time`` 时间戳，用于判断 DLL 是否真的在写
+        self._last_stamp: Optional[int] = None
 
     # -- 生命周期 ---------------------------------------------------------
 
@@ -738,7 +741,20 @@ class TelemetryReader(object):
         return ctypes.string_at(self._ptr, self.size)
 
     def read(self) -> Snapshot:
-        """读一次快照。永不抛异常。"""
+        """读一次快照。永不抛异常。
+
+        ``ok`` 的判定比单纯的 ``sdkActive`` 更宽容，原因：
+
+        某些 ``scs-telemetry.dll`` 构建（实测 v1.12.1 的 Windows release）
+        在游戏内正常刷数据时，``sdkActive`` / ``telemetry_plugin_revision``
+        / ``game`` 这几个头字段会一直是 0 —— 但 ``time`` 时间戳每秒递增、
+        ``speed`` / ``gear`` / ``rpm`` 都给出合理值。只认 ``sdkActive``
+        会让整个插件永远"连不上"。
+
+        所以这里用「**数据在动**」作为等价判据：``time`` 时间戳相比上一次
+        读取有变化，就说明 DLL 确实在写，可以放心用。``sdkActive`` 仍然
+        被视为最强的肯定信号（它为 1 就直接认）。
+        """
         try:
             buf = self._read_raw()
         except Exception as exc:
@@ -746,10 +762,35 @@ class TelemetryReader(object):
                 self._last_error = "read failed: %r" % (exc,)
             return empty_snapshot()
         try:
-            return parse_buffer(buf)
+            snap = parse_buffer(buf)
         except Exception as exc:  # pragma: no cover - 防御性
             self._last_error = "parse failed: %r" % (exc,)
             return empty_snapshot()
+
+        return self._promote_if_fresh(snap)
+
+    def _promote_if_fresh(self, snap: Snapshot) -> Snapshot:
+        """``sdkActive`` 为 0 但时间戳在前进时，把快照提升为 ok。
+
+        只在**确认时间戳有推进**时才提升，避免把一块静止的僵尸映射
+        （游戏崩溃后残留）当成有效数据。
+        """
+        if snap.ok:
+            self._last_stamp = snap.stamp
+            return snap
+
+        prev = self._last_stamp
+        self._last_stamp = snap.stamp
+
+        # 第一次读没有基准，无法判断是否在动；先记下不提升
+        if prev is None:
+            return snap
+        if snap.stamp == prev or snap.stamp == 0:
+            return snap
+
+        # 时间戳在推进 -> DLL 在写，数据可用
+        snap.ok = True
+        return snap
 
     # -- 便利 -------------------------------------------------------------
 
