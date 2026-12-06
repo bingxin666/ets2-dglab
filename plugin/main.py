@@ -259,31 +259,36 @@ class Plugin:
             return
         if self.client.send(payload):
             self._sent += 1
-            self._recent.append(str(payload.get("label") or cmd.key))
+            self._recent.append(str(payload.get("label") or cmd.note or cmd.key))
             del self._recent[:-5]
-            self._log_command(payload)
+            self._log_command(cmd)
         elif not self._superseded_warned:
             self._superseded_warned = True
             self.log("warning", "指令被客户端护栏拦下，检查字段是否越界")
 
-    def _log_command(self, payload: dict) -> None:
+    def _log_command(self, cmd: Command) -> None:
         """把每条真正发出的电击指令写进 DGHub 日志面板。"""
+        payload = cmd.payload
+        ch = payload.get("channel", "both")
+
+        # 持续强度：set_strength 是绝对值，直接显示目标百分比
+        if payload.get("op") == "set_strength":
+            pct = payload.get("pct", 0)
+            note = cmd.note or "持续强度"
+            # 纯车况基线不记（每 2 秒一条会淹没面板），
+            # 但状态型（速度/超速/离地/侧倾）值得记 —— 用户要确认它真的在工作。
+            if not note.startswith("车况"):
+                self.log("info", f"▲ {note} ch={ch}")
+            return
+
         label = payload.get("label") or "未知"
         delta = payload.get("delta_pct", 0)
-        ch = payload.get("channel", "both")
 
         if payload.get("strength_mode") == "rollback":
             dur = payload.get("duration_s", 0)
             preset = payload.get("preset")
             extra = f" 波形={preset}" if preset else ""
             self.log("info", f"⚡ {label} +{delta}% {dur:g}s ch={ch}{extra}")
-            return
-
-        # permanent（持续强度）默认不记 —— 每 2 秒一条会淹没面板。
-        # 但**状态型信号**（超速/离地/侧倾）的强度变化正是用户最想确认的，
-        # 而且它有节流、变化不频繁，值得记一条。
-        if label != "车况":
-            self.log("info", f"▲ {label} 持续强度 {delta}% ch={ch}")
 
     # -- 服务端消息 -------------------------------------------------------
     def _on_message(self, msg: dict) -> None:

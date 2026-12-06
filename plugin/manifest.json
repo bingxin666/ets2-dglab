@@ -434,9 +434,16 @@
         {
           "key": "max_delta_pct",
           "type": "percent",
-          "label": "单次最大增量",
+          "label": "单次电击上限",
           "default": 40,
-          "description": "任何一次电击都不会超过这个增量。硬上限。"
+          "description": "撞车/翻车这类「瞬间一下」最多加多少。这是安全红线。"
+        },
+        {
+          "key": "max_sustain_pct",
+          "type": "percent",
+          "label": "持续强度上限",
+          "default": 100,
+          "description": "速度/磨损这类持续状态最多到多少。与上面的「单次电击上限」各自独立 —— 早期两者共用一个值，导致持续强度也被压在 40%，车速再高设备也只有 80/200，几乎感觉不到。"
         },
         {
           "key": "min_interval_s",

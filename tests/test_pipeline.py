@@ -72,33 +72,34 @@ class TestPipeline:
         sim, reader, engine = pipeline
         sim.write({"sdkActive": True, "onJob": True, "speed": 30.0,
                    "wearEngine": 0.95, "wearChassis": 0.9, "wearWheels": 0.9})
-        engine.on_snapshot(reader.read(), now=0.0)
-        cmds = engine.on_snapshot(reader.read(), now=10.0)
-        perms = [c.payload for c in cmds if c.payload.get("strength_mode") == "permanent"]
+        # 首帧就建立基线（发一次 set_strength），所以收两帧合并看
+        cmds = list(engine.on_snapshot(reader.read(), now=0.0))
+        cmds += list(engine.on_snapshot(reader.read(), now=10.0))
+        perms = [c.payload for c in cmds if c.payload.get("op") == "set_strength"]
         assert perms, "严重磨损应当抬高持续强度"
-        assert perms[0]["delta_pct"] > 0
+        assert max(p["pct"] for p in perms) > 0
 
     def test_paused_in_game_retreats(self, pipeline):
         sim, reader, engine = pipeline
         sim.write({"sdkActive": True, "onJob": True, "speed": 30.0, "wearEngine": 1.0})
-        engine.on_snapshot(reader.read(), now=0.0)
-        assert engine.on_snapshot(reader.read(), now=10.0)
+        assert engine.on_snapshot(reader.read(), now=0.0)
 
         sim.write({"paused": True})
         snap = reader.read()
         assert snap.paused
         cmds = engine.on_snapshot(snap, now=20.0)
-        assert any(c.payload.get("delta_pct") == -100 for c in cmds)
+        assert any(c.payload.get("op") == "set_strength" and c.payload.get("pct") == 0
+                   for c in cmds)
 
     def test_leaving_job_retreats(self, pipeline):
         sim, reader, engine = pipeline
         sim.write({"sdkActive": True, "onJob": True, "speed": 30.0, "wearEngine": 1.0})
-        engine.on_snapshot(reader.read(), now=0.0)
-        assert engine.on_snapshot(reader.read(), now=10.0)
+        assert engine.on_snapshot(reader.read(), now=0.0)
 
         sim.write({"onJob": False})
         cmds = engine.on_snapshot(reader.read(), now=20.0)
-        assert any(c.payload.get("delta_pct") == -100 for c in cmds)
+        assert any(c.payload.get("op") == "set_strength" and c.payload.get("pct") == 0
+                   for c in cmds)
 
     def test_sdk_inactive_reports_not_ok(self, pipeline):
         sim, reader, engine = pipeline
@@ -145,14 +146,13 @@ class TestSafetyBoundsAcrossPipeline:
         cmds = _rollbacks(engine.on_snapshot(reader.read(), now=10.0))
         assert cmds and cmds[0]["channel"] == "b"
 
-    def test_always_on_tone_keeps_background(self, pipeline):
+    def test_wear_keeps_background(self, pipeline):
         sim, reader, engine = pipeline
-        engine.update_settings(Settings.from_config({"tone": "always_on"}))
         self._seed(sim, wearEngine=0.2)
         # update_settings 会在第一帧就强制重推 baseline，所以要收两帧来看
         first = engine.on_snapshot(reader.read(), now=0.0)
         second = engine.on_snapshot(reader.read(), now=10.0)
         perms = [c.payload for c in (*first, *second)
-                 if c.payload.get("strength_mode") == "permanent"]
-        assert perms, "always_on 应当有背景强度"
-        assert perms[0]["delta_pct"] > 0
+                 if c.payload.get("op") == "set_strength"]
+        assert perms, "磨损应当产生背景强度"
+        assert max(p["pct"] for p in perms) > 0

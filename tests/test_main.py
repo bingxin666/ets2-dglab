@@ -218,11 +218,8 @@ class TestStatusPublishing:
         """状态型（超速/离地）的持续强度变化要能看见。"""
         c = CapturingClient()
         p = M.Plugin(SchemeEngine(Settings()), None, c)
-        p._dispatch(Command(payload={
-            "op": "trigger", "action": "strength", "delta_pct": 28,
-            "strength_mode": "permanent", "duration_s": 0.0,
-            "channel": "a", "label": "超速 8",
-        }))
+        p._dispatch(Command(payload={"op": "set_strength", "channel": "a", "pct": 28},
+                            note="超速 8 持续强度 28%"))
         logs = [m["message"] for m in c.sent if m.get("op") == "log"]
         assert any("超速" in m and "28" in m for m in logs), logs
 
@@ -430,14 +427,14 @@ class TestShutdown:
         # 手动把 baseline 抬起来
         p.engine._last_base_sent = 30
         p._shutdown()
-        retreats = [x for x in c.sent if x.get("delta_pct") == -100]
+        retreats = [x for x in c.sent if x.get("op") == "set_strength" and x.get("pct") == 0]
         assert retreats, "退出时必须归零"
 
     def test_shutdown_is_noop_when_idle(self):
         c = CapturingClient()
         p = M.Plugin(SchemeEngine(Settings()), None, c)
         p._shutdown()
-        assert [x for x in c.sent if x.get("delta_pct") == -100] == []
+        assert [x for x in c.sent if x.get("op") == "set_strength" and x.get("pct") == 0] == []
 
     def test_shutdown_survives_client_errors(self):
         class Boom:

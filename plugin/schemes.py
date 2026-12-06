@@ -27,6 +27,10 @@ from typing import Any, Iterable
 # 调参常量（都是"安全上限"性质，面板里只能往小调）
 # ---------------------------------------------------------------------------
 
+#: 波形续播间隔（秒）。DG-LAB 的 pulse 是一段有限帧数，播完就停；
+#: 必须周期性重发，否则持续强度只有数值、没有电流。
+WAVE_REFRESH_S = 1.5
+
 #: 超速判定的速度容差（km/h）。
 #: 遥测里的 speed / speedLimit 都是浮点，定速巡航卡在限速线上时会
 #: 在临界值附近抖动。容差太小会连续触发，所以留 0.5 km/h。
@@ -69,7 +73,8 @@ class Settings:
     require_on_job: bool = True
 
     # --- 安全 ---
-    max_delta_pct: int = 40             # 单次最大增量
+    max_delta_pct: int = 40             # 单次瞬时电击的最大增量（安全红线）
+    max_sustain_pct: int = 100          # 持续强度的上限（独立于单次电击）
     min_interval_s: float = 0.8         # 全局最短触发间隔
     base_throttle_s: float = 2.0        # baseline 变更最短间隔
     base_step_min: int = 1              # baseline 变更最小步进
@@ -160,6 +165,7 @@ class Settings:
         s.channel = s.channel if s.channel in ("a", "b", "both") else "both"
         s.idle_strength = _clamp(s.idle_strength, 0, 100)
         s.max_delta_pct = _clamp(s.max_delta_pct, 0, 100)
+        s.max_sustain_pct = _clamp(s.max_sustain_pct, 0, 100)
         s.min_interval_s = _clamp(s.min_interval_s, 0.2, 30.0)
         s.base_throttle_s = _clamp(s.base_throttle_s, 0.5, 60.0)
         s.base_step_min = _clamp(s.base_step_min, 1, 50)
@@ -196,6 +202,7 @@ class Command:
     payload: dict[str, Any]
     key: str = ""       # 内部去重键，不外发
     priority: int = 0   # 内部优先级，不外发
+    note: str = ""      # 给日志用的人类可读说明，不外发
 
 
 class SchemeEngine:
@@ -220,6 +227,8 @@ class SchemeEngine:
 
         # 超速持续计时
         self._overspeed_since: float | None = None
+        #: 上一次补发波形的时间，用于周期续播
+        self._last_wave_at: float = -1e9
 
         #: 各"事件型"信号上一次的开关状态，用于边沿触发。
         #: 只有从 False -> True 那一刻才算"发生了这件事"，
@@ -449,9 +458,14 @@ class SchemeEngine:
         reach = 0.0
         if s.a_enabled:
             reach = self._sustained_reach(snap)
-            # 超速 / 离地 / 侧倾这些是"A 的状态"，用 A 的总开关管；
-            # 但它们的强度上限不该超过 max_delta_pct（安全红线）。
-            reach = _clamp(reach, 0.0, float(s.max_delta_pct))
+            # 持续状态用自己的上限，**不受 max_delta_pct 约束**。
+            #
+            # max_delta_pct 是给「单次瞬时电击」用的安全红线（撞一下最多多狠）。
+            # 早期把它也套在持续强度上，导致无论车速多高、车况多烂，
+            # 输出永远卡在 40% 换算的设备值 80/200 上 —— 用户完全感觉不到，
+            # 还以为插件没工作（实测反馈：「互动是有了，但没有实际电我」）。
+            # 持续强度有自己的、更宽的区间。
+            reach = _clamp(reach, 0.0, float(s.max_sustain_pct))
 
         if reach > 0.0:
             # 行驶状态直接叠加，不乘速度衰减 —— 它本身就是由速度/姿态定义的
@@ -464,29 +478,56 @@ class SchemeEngine:
             )
             target = s.idle_strength + s.damage_weight * damage * factor
 
-        target = int(round(_clamp(target, 0.0, 100.0)))
-
-        # 节流：步进够大 + 间隔够久 才发，避免刷爆配置写盘
-        # 首帧不发：baseline 本来就是 idle_strength，不必再声明一次
-        if self._last_base_sent is None:
-            self._last_base_sent = s.idle_strength
-            return []
-        if abs(target - self._last_base_sent) < s.base_step_min:
-            return []
-        if now - self._last_base_at < s.base_throttle_s:
-            return []
-
-        self._last_base_at = now
-        delta = target - s.idle_strength
-        self._last_base_sent = target
+        target = int(round(_clamp(target, 0.0, float(s.max_sustain_pct))))
 
         reason = self._reach_reason(snap) if reach > 0 else "车况"
-        payload = self._trigger_payload(
-            action="strength", delta_pct=delta,
-            mode="permanent", duration_s=0.0, preset="",
-            label=reason, name=f"持续强度 {target}%",
-        )
-        return [Command(payload=payload, key="baseline", priority=5)]
+        # 持续强度用哪个波形：状态型（速度/超速）用冲击波形，
+        # 纯车况用持续波形。两者都为空时只能设强度（用户没配波形）。
+        preset = s.preset_impact if reach > 0 else s.preset_sustained
+
+        out: list[Command] = []
+
+        # --- 1) 强度：节流后才发（步进够大 + 间隔够久）---
+        # 用 set_strength（绝对百分比），不能用 trigger+permanent。
+        #
+        # trigger 的 permanent 是**累加**语义（文档：「baseline 永久 +10%」），
+        # 而我们算出来的是「当前应该处于多少」这个绝对目标值。
+        # 早期版本用 permanent 发 target，每变一次就在 baseline 上再加一次，
+        # 强度一路累积膨胀直到撞上 max_delta_pct，
+        # 用户看到的是「一直卡在某个固定值」，根本感觉不到它跟着车速走。
+        strength_due = (
+            self._last_base_sent is None
+            or abs(target - self._last_base_sent) >= s.base_step_min
+        ) and now - self._last_base_at >= s.base_throttle_s
+
+        if strength_due:
+            self._last_base_at = now
+            self._last_base_sent = target
+            out.append(Command(
+                payload={"op": "set_strength", "channel": s.channel, "pct": int(target)},
+                key="baseline", priority=5,
+                note=f"{reason} 持续强度 {target}%",
+            ))
+
+        # --- 2) 波形：**独立续播**，不受强度节流影响 ---
+        #
+        # set_strength 只设强度不送波形。DG-LAB 必须有波形在播，电极才会真正输出；
+        # 只有强度没有波形，设备上就是「有数值、无电流」—— 用户完全感觉不到。
+        #
+        # 而 pulse 是一段有限帧数，播完就停，所以必须周期重发。
+        # 这是实测踩到的坑：日志里强度改了上百次，波形全天只发过 1 次。
+        #
+        # 两个节流必须分开：早期把波形挂在强度节流后面 return，
+        # 强度不变时波形也永远不发 —— 正好就是「速度稳定在 105 就一直没电」。
+        if preset and now - self._last_wave_at >= WAVE_REFRESH_S:
+            self._last_wave_at = now
+            out.append(Command(
+                payload={"op": "pulse", "preset": preset, "channel": s.channel},
+                key="wave", priority=4,
+                note=f"波形 {preset}",
+            ))
+
+        return out
 
     def _sustained_reach(self, snap: Any) -> float:
         """A 方案里那些**持续状态**折算成强度增量（百分比）。
@@ -591,12 +632,15 @@ class SchemeEngine:
             return []
         self._last_base_at = now
         self._last_base_sent = s.idle_strength
-        payload = self._trigger_payload(
-            action="strength", delta_pct=-100,
-            mode="permanent", duration_s=0.0, preset="",
-            label="回收", name=f"归零（{reason}）",
-        )
-        return [Command(payload=payload, key="baseline", priority=1)]
+        # 与持续强度一致的绝对语义：直接设到 idle_strength。
+        # 用 trigger+permanent(-100) 会把 baseline 减 100 而不是"设为 0"，
+        # 两者语义不同，混用会让设备值对不上。
+        return [Command(
+            payload={"op": "set_strength", "channel": s.channel,
+                     "pct": int(s.idle_strength)},
+            key="baseline", priority=1,
+            note=f"归零（{reason}）",
+        )]
 
     # -- 工具 -------------------------------------------------------------
     def _trigger_payload(

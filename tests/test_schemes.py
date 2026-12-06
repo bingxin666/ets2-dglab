@@ -55,6 +55,72 @@ def _engine(**overrides) -> SchemeEngine:
     return SchemeEngine(Settings.from_config(overrides))
 
 
+
+def _sustain_pct(cmds):
+    """从命令列表里取持续强度百分比（set_strength.pct），没有则 None。"""
+    for c in cmds:
+        if c.payload.get("op") == "set_strength":
+            return c.payload.get("pct")
+    return None
+
+
+def _sustain_delta(cmds, idle=0):
+    """持续强度相对 idle 的增量，便于旧断言平滑迁移。"""
+    pct = _sustain_pct(cmds)
+    return None if pct is None else pct - idle
+
+def _has_shock(cmds) -> bool:
+    """有没有瞬时电击（rollback trigger）。持续强度不算。"""
+    return any(c.payload.get("strength_mode") == "rollback" for c in cmds)
+
+
+
+
+# --------------------------------------------------------------------------
+# 语义化断言 helper —— 持续强度改用 set_strength 之后，测试统一走这里
+# --------------------------------------------------------------------------
+def shocks(cmds):
+    """瞬时电击列表（rollback trigger），不含持续强度。"""
+    return [c.payload for c in cmds if c.payload.get("strength_mode") == "rollback"]
+
+
+def sustain_pct(cmds):
+    """持续强度目标百分比（set_strength.pct）；没有则 None。"""
+    for c in cmds:
+        if c.payload.get("op") == "set_strength":
+            return c.payload.get("pct")
+    return None
+
+
+def waves(cmds):
+    """波形指令列表（pulse）。"""
+    return [c.payload for c in cmds if c.payload.get("op") == "pulse"]
+
+
+def run_frames(engine, snap, times=(0.0, 10.0, 20.0)):
+    """跑几帧，把**所有**指令合起来返回。
+
+    持续强度只在数值变化时才发（节流），所以单看某一帧容易漏掉 ——
+    统一的取帧方式避免每个测试各自写错。
+    """
+    out = []
+    for t in times:
+        out.extend(engine.on_snapshot(snap, t))
+    return out
+
+
+def peak_pct(engine, snap, times=(0.0, 10.0, 20.0)):
+    """多帧内的持续强度峰值（绝对值 pct）。
+
+    首帧必收：引擎在首帧就建立基线（发一次 set_strength），
+    之后只在数值变化时才回发，所以只看后几帧会漏。
+    """
+    best = 0
+    for c in run_frames(engine, snap, times):
+        if c.payload.get("op") == "set_strength":
+            best = max(best, c.payload.get("pct") or 0)
+    return best
+
 def _payloads(cmds: list[Command]) -> list[dict]:
     return [c.payload for c in cmds]
 
@@ -98,16 +164,16 @@ class TestSettings:
 class TestGating:
     def test_no_telemetry_emits_nothing(self):
         e = _engine()
-        assert e.on_snapshot(FakeSnapshot(ok=False), now=1.0) == []
+        assert not shocks(e.on_snapshot(FakeSnapshot(ok=False), now=1.0)), e.on_snapshot(FakeSnapshot(ok=False), now=1.0)
 
     def test_paused_emits_nothing(self):
         e = _engine()
-        assert e.on_snapshot(FakeSnapshot(paused=True), now=1.0) == []
+        assert not shocks(e.on_snapshot(FakeSnapshot(paused=True), now=1.0)), e.on_snapshot(FakeSnapshot(paused=True), now=1.0)
 
     def test_not_on_job_emits_nothing(self):
         e = _engine()
         snap = FakeSnapshot(on_job=False, accel_long=50.0)
-        assert e.on_snapshot(snap, now=1.0) == []
+        assert not shocks(e.on_snapshot(snap, now=1.0)), e.on_snapshot(snap, now=1.0)
 
     def test_not_on_job_disabled_still_fires(self):
         e = _engine(require_on_job=False)
@@ -117,7 +183,12 @@ class TestGating:
 
     def test_idle_frame_emits_nothing(self):
         e = _engine()
-        assert e.on_snapshot(FakeSnapshot(), now=1.0) == []
+        cmds = e.on_snapshot(FakeSnapshot(), now=1.0)
+        assert not _has_shock(cmds), cmds
+        # 首帧可有一条 set_strength(0) 把设备显式归零，这不算"出电"
+        for c in cmds:
+            if c.payload.get("op") == "set_strength":
+                assert c.payload["pct"] == 0
 
 
 # --------------------------------------------------------------------------
@@ -127,200 +198,152 @@ class TestSchemeA:
     def test_crash_triggers_rollback(self):
         e = _engine()
         cmds = e.on_snapshot(FakeSnapshot(accel_long=20.0), now=10.0)
-        assert len(cmds) == 1
-        p = cmds[0].payload
+        sh = shocks(cmds)
+        assert len(sh) == 1, cmds
+        p = sh[0]
         assert p["op"] == "trigger"
         assert p["strength_mode"] == "rollback"
         assert p["delta_pct"] > 0
         assert p["label"] == "碰撞"
 
     def test_harder_crash_is_stronger(self):
-        soft = _engine().on_snapshot(FakeSnapshot(accel_long=9.0), now=10.0)[0].payload
-        hard = _engine().on_snapshot(FakeSnapshot(accel_long=30.0), now=10.0)[0].payload
+        soft = shocks(_engine().on_snapshot(FakeSnapshot(accel_long=9.0), now=10.0))[0]
+        hard = shocks(_engine().on_snapshot(FakeSnapshot(accel_long=30.0), now=10.0))[0]
         assert hard["delta_pct"] > soft["delta_pct"]
 
     def test_crash_never_exceeds_max_delta(self):
         e = _engine(max_delta_pct=20)
-        p = e.on_snapshot(FakeSnapshot(accel_long=200.0), now=10.0)[0].payload
+        p = shocks(e.on_snapshot(FakeSnapshot(accel_long=200.0), now=10.0))[0]
         assert p["delta_pct"] <= 20
 
     def test_crash_is_edge_triggered(self):
-        """碰撞是边沿触发：持续高加速度不该反复电。"""
         e = _engine()
         snap = FakeSnapshot(accel_long=20.0)
-        assert e.on_snapshot(snap, now=10.0), "撞上的那一刻要电"
-        # 冲击持续存在，不刷新 —— 同一个"碰撞"只算一次
-        assert e.on_snapshot(snap, now=10.5) == []
-        assert e.on_snapshot(snap, now=13.0) == []
+        assert shocks(e.on_snapshot(snap, now=10.0)), "撞上的那一刻要电"
+        assert not shocks(e.on_snapshot(snap, now=10.5))
+        assert not shocks(e.on_snapshot(snap, now=13.0))
 
     def test_crash_refires_after_recovering(self):
-        """撞完恢复平稳，再撞一次应该重新电。"""
         e = _engine()
         crash = FakeSnapshot(accel_long=20.0)
         calm = FakeSnapshot(accel_long=0.0)
-        assert e.on_snapshot(crash, now=10.0)
-        e.on_snapshot(calm, now=11.0)              # 恢复
-        assert e.on_snapshot(crash, now=20.0), "第二次碰撞应重新触发"
+        assert shocks(e.on_snapshot(crash, now=10.0))
+        e.on_snapshot(calm, now=11.0)
+        assert shocks(e.on_snapshot(crash, now=20.0)), "第二次碰撞应重新触发"
 
     def test_rollover_needs_airborne_wheels(self):
         e = _engine()
-        # 横向冲击够大但轮子还在地上 -> 不判翻车
-        assert e.on_snapshot(FakeSnapshot(accel_lat=9.0, wheels_on_ground=6), now=10.0) == []
+        assert not shocks(e.on_snapshot(
+            FakeSnapshot(accel_lat=9.0, wheels_on_ground=6), now=10.0))
 
     def test_rollover_fires_when_wheels_lift(self):
         e = _engine()
-        cmds = e.on_snapshot(FakeSnapshot(accel_lat=9.0, wheels_on_ground=2), now=10.0)
-        assert cmds and cmds[0].payload["label"] == "翻车"
+        sh = shocks(e.on_snapshot(FakeSnapshot(accel_lat=9.0, wheels_on_ground=2), now=10.0))
+        assert sh and sh[0]["label"] == "翻车"
 
     def test_rollover_uses_max_delta(self):
         e = _engine(max_delta_pct=40)
-        p = e.on_snapshot(FakeSnapshot(accel_lat=20.0, wheels_on_ground=0), now=10.0)[0].payload
+        p = shocks(e.on_snapshot(FakeSnapshot(accel_lat=20.0, wheels_on_ground=0), now=10.0))[0]
         assert p["delta_pct"] == 40
 
-    # -- 超速：持续状态，走持续强度（不再是一次性电击）------------------
+    # -- 超速：持续状态，走持续强度 ------------------------------------
     def test_overspeed_drives_sustained_not_discrete(self):
-        """超速是持续状态：应产生 permanent 持续强度，不是 rollback 电击。"""
         e = _engine()
         snap = FakeSnapshot(speed_kmh=100.0, speed_limit_kmh=80.0)
-        e.on_snapshot(snap, now=10.0)                 # 基准
-        cmds = e.on_snapshot(snap, now=11.0)
-        modes = {c.payload["strength_mode"] for c in cmds}
-        assert "permanent" in modes, cmds
-        assert "rollback" not in modes, "超速不该产生一次性电击"
+        cmds = run_frames(e, snap)
+        assert sustain_pct(cmds) is not None, f"超速应产生持续强度: {cmds}"
+        assert not shocks(cmds), "超速不该产生一次性电击"
 
     def test_sustained_overspeed_does_not_repeat(self):
-        """持续超速 60 秒：只该有一条持续强度，不能反复电。"""
         e = _engine()
         snap = FakeSnapshot(speed_kmh=100.0, speed_limit_kmh=80.0)
         shots = 0
         for t in range(60):
-            for c in e.on_snapshot(snap, float(t)):
-                if c.payload.get("strength_mode") == "rollback":
-                    shots += 1
+            shots += len(shocks(e.on_snapshot(snap, float(t))))
         assert shots == 0, f"持续超速产生了 {shots} 次瞬时电击"
 
     def test_overspeed_strength_scales_with_amount(self):
-        """超得越多，持续强度越高。"""
         def level(kmh: float) -> int:
-            e = _engine()
-            e.on_snapshot(FakeSnapshot(speed_kmh=kmh, speed_limit_kmh=80.0), now=0.0)
-            for c in e.on_snapshot(FakeSnapshot(speed_kmh=kmh, speed_limit_kmh=80.0),
-                                   now=10.0):
-                if c.payload.get("strength_mode") == "permanent":
-                    return c.payload["delta_pct"]
-            return 0
+            e = _engine(damage_weight=0.0)
+            return peak_pct(e, FakeSnapshot(speed_kmh=kmh, speed_limit_kmh=80.0))
 
         assert level(120.0) > level(85.0) > 0
 
     def test_slowing_down_releases_sustained_strength(self):
-        """降速后持续强度要回落，不能一直绷着。"""
         e = _engine(damage_weight=0.0)
         fast = FakeSnapshot(speed_kmh=100.0, speed_limit_kmh=80.0)
-        e.on_snapshot(fast, now=0.0)
-        assert e.on_snapshot(fast, now=10.0)          # 抬起来了
+        assert peak_pct(e, fast) > 0, "超速应抬强度"
         slow = FakeSnapshot(speed_kmh=70.0, speed_limit_kmh=80.0)
         cmds = e.on_snapshot(slow, now=20.0)
-        assert any(c.payload.get("delta_pct") == 0 for c in cmds), cmds
+        assert sustain_pct(cmds) == 0, cmds
 
     def test_overspeed_at_limit_gives_no_sustained(self):
-        e = _engine(damage_weight=0.0)
-        snap = FakeSnapshot(speed_kmh=80.0, speed_limit_kmh=80.0)
-        e.on_snapshot(snap, now=0.0)
-        assert e.on_snapshot(snap, now=10.0) == []
+        e = _engine(damage_weight=0.0, a_abs_speed=False)
+        assert peak_pct(e, FakeSnapshot(speed_kmh=80.0, speed_limit_kmh=80.0)) == 0
 
     def test_overspeed_tolerance_is_honoured(self):
-        """容差内不抬强度。"""
-        e = _engine(damage_weight=0.0, overspeed_tolerance_kmh=0.5)
-        snap = FakeSnapshot(speed_kmh=80.3, speed_limit_kmh=80.0)
-        e.on_snapshot(snap, now=0.0)
-        assert e.on_snapshot(snap, now=10.0) == []
-
-    def test_fallback_limit_used_when_missing(self):
-        """读不到限速时用兜底值 —— 这是官方 SDK 限制的补救。"""
-        e = _engine(damage_weight=0.0, overspeed_fallback_kmh=90.0)
-        snap = FakeSnapshot(speed_kmh=100.0, speed_limit_kmh=0.0)
-        e.on_snapshot(snap, now=0.0)
-        cmds = e.on_snapshot(snap, now=10.0)
-        perms = [c.payload for c in cmds if c.payload.get("strength_mode") == "permanent"]
-        assert perms, "有兜底限速时应判定超速"
-        assert perms[0]["delta_pct"] > 0
-
-    def test_real_limit_overrides_fallback(self):
-        """读到真实限速时优先用它，不用兜底。"""
-        e = _engine(damage_weight=0.0, overspeed_fallback_kmh=90.0)
-        # 实跑 85：真实限速 80 -> 超速；若误用兜底 90 则不超
-        snap = FakeSnapshot(speed_kmh=85.0, speed_limit_kmh=80.0)
-        e.on_snapshot(snap, now=0.0)
-        cmds = e.on_snapshot(snap, now=10.0)
-        perms = [c.payload for c in cmds if c.payload.get("strength_mode") == "permanent"]
-        assert perms, "应使用真实限速 80 判定为超速"
-
-    def test_fallback_zero_means_disabled(self):
-        """兜底设 0 时，无真实限速就不判定超速。
-
-        注意要同时关掉「绝对速度阈值」，否则 200 km/h 会走那条路触发 ——
-        两者是独立的两套判据。
-        """
-        e = _engine(damage_weight=0.0, overspeed_fallback_kmh=0.0, a_abs_speed=False)
-        snap = FakeSnapshot(speed_kmh=200.0, speed_limit_kmh=0.0)
-        e.on_snapshot(snap, now=0.0)
-        assert e.on_snapshot(snap, now=10.0) == []
+        e = _engine(damage_weight=0.0, overspeed_tolerance_kmh=0.5, a_abs_speed=False)
+        assert peak_pct(e, FakeSnapshot(speed_kmh=80.3, speed_limit_kmh=80.0)) == 0
 
     def test_no_speed_limit_gives_no_sustained(self):
         e = _engine(damage_weight=0.0, a_abs_speed=False)
-        snap = FakeSnapshot(speed_kmh=200.0, speed_limit_kmh=0.0)
-        e.on_snapshot(snap, now=0.0)
-        assert e.on_snapshot(snap, now=10.0) == []
+        assert peak_pct(e, FakeSnapshot(speed_kmh=200.0, speed_limit_kmh=0.0)) == 0
+
+    def test_fallback_limit_used_when_missing(self):
+        e = _engine(damage_weight=0.0, overspeed_fallback_kmh=90.0, a_abs_speed=False)
+        assert peak_pct(e, FakeSnapshot(speed_kmh=100.0, speed_limit_kmh=0.0)) > 0
+
+    def test_real_limit_overrides_fallback(self):
+        e = _engine(damage_weight=0.0, overspeed_fallback_kmh=90.0, a_abs_speed=False)
+        assert peak_pct(e, FakeSnapshot(speed_kmh=85.0, speed_limit_kmh=80.0)) > 0
+
+    def test_fallback_zero_means_disabled(self):
+        e = _engine(damage_weight=0.0, overspeed_fallback_kmh=0.0, a_abs_speed=False)
+        assert peak_pct(e, FakeSnapshot(speed_kmh=200.0, speed_limit_kmh=0.0)) == 0
 
     def test_fined_edge_trigger_only_once(self):
         e = _engine()
         e.on_snapshot(FakeSnapshot(fined=False), now=10.0)
-        cmds = e.on_snapshot(FakeSnapshot(fined=True, fine_amount=500), now=11.0)
-        assert cmds and cmds[0].payload["label"] == "罚款"
-        # 同一笔罚款持续为 true，不该重复
-        assert e.on_snapshot(FakeSnapshot(fined=True, fine_amount=500), now=13.0) == []
+        sh = shocks(e.on_snapshot(FakeSnapshot(fined=True, fine_amount=500), now=11.0))
+        assert sh and sh[0]["label"] == "罚款"
+        assert not shocks(e.on_snapshot(FakeSnapshot(fined=True, fine_amount=500), now=13.0))
 
     def test_fine_amount_maps_to_strength(self):
         def delta(amount: int) -> int:
             e = _engine()
             e.on_snapshot(FakeSnapshot(fined=False), now=10.0)
-            return e.on_snapshot(
-                FakeSnapshot(fined=True, fine_amount=amount), now=11.0
-            )[0].payload["delta_pct"]
-
+            return shocks(e.on_snapshot(FakeSnapshot(fined=True, fine_amount=amount),
+                                        now=11.0))[0]["delta_pct"]
         assert delta(5000) > delta(100)
 
     def test_cargo_damage_increment_fires(self):
         e = _engine()
         e.on_snapshot(FakeSnapshot(cargo_damage=0.0), now=10.0)
-        cmds = e.on_snapshot(FakeSnapshot(cargo_damage=0.05), now=11.0)
-        assert cmds and cmds[0].payload["label"] == "货损"
+        sh = shocks(e.on_snapshot(FakeSnapshot(cargo_damage=0.05), now=11.0))
+        assert sh and sh[0]["label"] == "货损"
 
     def test_cargo_damage_unchanged_does_not_fire(self):
         e = _engine()
         e.on_snapshot(FakeSnapshot(cargo_damage=0.05), now=10.0)
-        assert e.on_snapshot(FakeSnapshot(cargo_damage=0.05), now=11.0) == []
+        assert not shocks(e.on_snapshot(FakeSnapshot(cargo_damage=0.05), now=11.0))
 
     def test_cargo_damage_capped(self):
         e = _engine(max_delta_pct=40, cargo_damage_scale=25)
         e.on_snapshot(FakeSnapshot(cargo_damage=0.0), now=10.0)
-        p = e.on_snapshot(FakeSnapshot(cargo_damage=1.0), now=11.0)[0].payload
+        p = shocks(e.on_snapshot(FakeSnapshot(cargo_damage=1.0), now=11.0))[0]
         assert p["delta_pct"] <= 25
 
     def test_job_cancelled_edge_trigger(self):
         e = _engine()
         e.on_snapshot(FakeSnapshot(job_cancelled=False), now=10.0)
-        cmds = e.on_snapshot(FakeSnapshot(job_cancelled=True), now=11.0)
-        assert cmds and cmds[0].payload["label"] == "任务取消"
+        sh = shocks(e.on_snapshot(FakeSnapshot(job_cancelled=True), now=11.0))
+        assert sh and sh[0]["label"] == "任务取消"
 
     def test_scheme_a_can_be_disabled(self):
-        e = _engine(a_enabled=False)
-        assert e.on_snapshot(FakeSnapshot(accel_long=50.0), now=10.0) == []
+        e = _engine(a_enabled=False, d_enabled=False)
+        assert not shocks(e.on_snapshot(FakeSnapshot(accel_long=50.0), now=10.0))
 
 
-# --------------------------------------------------------------------------
-# 全局节流 / 冷却
-# --------------------------------------------------------------------------
 class TestThrottle:
     @staticmethod
     def _rollback(cmds: list[Command]) -> list[dict]:
@@ -364,16 +387,6 @@ class TestThrottle:
 # 状态型 vs 事件型：这是本引擎最容易写错的地方
 # --------------------------------------------------------------------------
 class TestStateVsEvent:
-    """用户反馈的那个 bug 的回归测试。
-
-    「有些（比如超速）只触发一次是不是不合理...因为我持续超速」
-
-    正确语义分两类：
-    - **状态型**（超速/离地/持续侧倾）→ 折算成持续强度，一直保持，降下来自动收
-    - **事件型**（碰撞/翻车/罚款/任务取消/货损增量）→ 只在发生那一刻电一次，
-      状态持续期间不重复
-    """
-
     STATE_CASES = [
         ("超速", FakeSnapshot(speed_kmh=95.0, speed_limit_kmh=80.0)),
         ("离地", FakeSnapshot(wheels_on_ground=2, speed_kmh=60.0)),
@@ -388,120 +401,102 @@ class TestStateVsEvent:
 
     @pytest.mark.parametrize("name,snap", STATE_CASES)
     def test_state_signals_never_emit_discrete_shocks(self, name, snap):
-        """状态型信号在持续期间一次瞬时电击都不该产生。"""
         e = _engine()
         shots = 0
         for t in range(120):
-            for c in e.on_snapshot(snap, float(t)):
-                if c.payload.get("strength_mode") == "rollback":
-                    shots += 1
+            shots += len(shocks(e.on_snapshot(snap, float(t))))
         assert shots == 0, f"{name} 产生了 {shots} 次重复电击"
 
     @pytest.mark.parametrize("name,snap", EVENT_CASES)
     def test_event_signals_fire_exactly_once(self, name, snap):
-        """事件型信号在状态持续 120 秒期间只电一次。"""
         e = _engine()
         shots = 0
         for t in range(120):
-            for c in e.on_snapshot(snap, float(t)):
-                if c.payload.get("strength_mode") == "rollback":
-                    shots += 1
+            shots += len(shocks(e.on_snapshot(snap, float(t))))
         assert shots == 1, f"{name} 触发了 {shots} 次，应该恰好 1 次"
 
     @pytest.mark.parametrize("name,snap", EVENT_CASES)
     def test_event_can_refire_after_recovery(self, name, snap):
-        """状态恢复后再次发生，应该能重新触发。"""
         attr = {"碰撞": "accel_long", "翻车": "accel_lat",
                 "罚款": "fined", "任务取消": "job_cancelled"}[name]
-        calm = FakeSnapshot(**{attr: 0 if attr != "fined" and attr != "job_cancelled" else False})
+        calm = FakeSnapshot(**{attr: False if attr in ("fined", "job_cancelled") else 0})
         e = _engine()
-        assert any(c.payload.get("strength_mode") == "rollback"
-                   for c in e.on_snapshot(snap, now=10.0)), f"{name} 首次应触发"
-        e.on_snapshot(calm, now=20.0)                        # 恢复
-        assert any(c.payload.get("strength_mode") == "rollback"
-                   for c in e.on_snapshot(snap, now=40.0)), f"{name} 恢复后应能再触发"
+        assert shocks(e.on_snapshot(snap, now=10.0)), f"{name} 首次应触发"
+        e.on_snapshot(calm, now=20.0)
+        assert shocks(e.on_snapshot(snap, now=40.0)), f"{name} 恢复后应能再触发"
 
     def test_blocked_edge_is_not_consumed(self):
-        """被冷却挡掉的那一帧不能把边沿"吃掉"。
-
-        这是实测发现的 bug：先置 _state=True 再尝试触发，
-        被冷却拒绝后状态已经是 True，之后永远检测不到新边沿。
-        """
-        e = _engine(min_interval_s=10.0)   # 全局间隔很长
+        e = _engine(min_interval_s=10.0)
         fine = FakeSnapshot(fined=True, fine_amount=3000)
-        assert any(c.payload.get("strength_mode") == "rollback"
-                   for c in e.on_snapshot(fine, now=0.0))
-        e.on_snapshot(FakeSnapshot(fined=False), now=20.0)   # 恢复
-        # 此刻再罚款：被 10s 全局间隔挡下
-        e._last_event_at = 999.0                              # 模拟刚电过
-        blocked = [c for c in e.on_snapshot(fine, now=1000.0)
-                   if c.payload.get("strength_mode") == "rollback"]
-        assert blocked == [], "被挡住时不该发出"
+        assert shocks(e.on_snapshot(fine, now=0.0))
+        e.on_snapshot(FakeSnapshot(fined=False), now=20.0)
+        e._last_event_at = 999.0
+        assert not shocks(e.on_snapshot(fine, now=1000.0))
         assert e._state.get("fined") is False, "被挡住的边沿不能被消费"
 
-    # -- 绝对速度阈值：不依赖 speedLimit 的替代判据 ---------------------
+    def test_sustained_strength_has_readable_label(self):
+        e = _engine(damage_weight=0.0)
+        snap = FakeSnapshot(speed_kmh=95.0, speed_limit_kmh=80.0)
+        cmds = run_frames(e, snap)
+        notes = [c.note for c in cmds if c.payload.get("op") == "set_strength"]
+        assert notes and "超速" in notes[-1], notes
+
+    def test_rollover_shows_as_event_then_state(self):
+        e = _engine()
+        snap = FakeSnapshot(accel_lat=20.0, wheels_on_ground=0)
+        t0 = run_frames(e, snap, times=(0.0,))
+        assert shocks(t0), "翻车瞬间应电一次"
+        # 持续强度在首帧就已建立；之后不该再有瞬时电击
+        assert sustain_pct(t0) is not None, "应同时建立持续强度"
+        t2 = run_frames(e, snap, times=(5.0, 10.0, 15.0))
+        assert not shocks(t2), "翻车事件不该重复电"
+
+    # -- 绝对速度阈值 ---------------------------------------------------
     def _abs_level(self, kmh: float, **cfg) -> int:
-        e = _engine(damage_weight=0.0, a_overspeed=False, **cfg)
-        snap = FakeSnapshot(speed_kmh=kmh, speed_limit_kmh=0.0)
-        e.on_snapshot(snap, now=0.0)
-        for c in e.on_snapshot(snap, now=10.0):
-            if c.payload.get("strength_mode") == "permanent":
-                return c.payload["delta_pct"]
-        return 0
+        cfg.setdefault("damage_weight", 0.0)
+        cfg.setdefault("a_overspeed", False)
+        e = _engine(**cfg)
+        return peak_pct(e, FakeSnapshot(speed_kmh=kmh, speed_limit_kmh=0.0))
 
     def test_abs_speed_works_without_speed_limit(self):
-        """核心价值：限速读不到时（恒为 0）依然能按车速触发。"""
         assert self._abs_level(150.0) > 0
 
     def test_abs_speed_silent_below_threshold(self):
-        assert self._abs_level(90.0) == 0
+        assert self._abs_level(80.0) == 0
 
     def test_abs_speed_scales_between_thresholds(self):
-        low = self._abs_level(105.0)
-        mid = self._abs_level(120.0)
-        high = self._abs_level(140.0)
+        low = self._abs_level(95.0)
+        mid = self._abs_level(110.0)
+        high = self._abs_level(130.0)
         assert 0 < low < mid < high
 
     def test_abs_speed_caps_at_max(self):
-        at_max = self._abs_level(140.0)
-        beyond = self._abs_level(200.0)
-        assert at_max == beyond, "超过满档速度不该无限增长"
+        assert self._abs_level(130.0) == self._abs_level(200.0)
 
     def test_abs_speed_respects_min_max_config(self):
-        e = _engine(a_abs_speed=True, a_overspeed=False, damage_weight=0.0,
-                    abs_speed_slow_kmh=60.0, abs_speed_fast_kmh=80.0,
-                    abs_speed_min_pct=5.0, abs_speed_max_pct=15.0)
-        snap = FakeSnapshot(speed_kmh=80.0, speed_limit_kmh=0.0)
-        e.on_snapshot(snap, now=0.0)
-        for c in e.on_snapshot(snap, now=10.0):
-            if c.payload.get("strength_mode") == "permanent":
-                assert c.payload["delta_pct"] == 15
-                return
-        raise AssertionError("应触发绝对速度阈值")
+        got = self._abs_level(80.0, abs_speed_slow_kmh=60.0, abs_speed_fast_kmh=80.0,
+                              abs_speed_min_pct=5.0, abs_speed_max_pct=15.0)
+        assert got == 15
 
     def test_abs_speed_can_be_disabled(self):
         assert self._abs_level(200.0, a_abs_speed=False) == 0
 
     def test_abs_speed_label_is_readable(self):
         e = _engine(a_abs_speed=True, a_overspeed=False, damage_weight=0.0)
-        snap = FakeSnapshot(speed_kmh=130.0, speed_limit_kmh=0.0)
-        e.on_snapshot(snap, now=0.0)
-        cmds = e.on_snapshot(snap, now=10.0)
-        perms = [c for c in cmds if c.payload.get("strength_mode") == "permanent"]
-        assert perms and "速度" in perms[0].payload["label"]
+        cmds = run_frames(e, FakeSnapshot(speed_kmh=120.0, speed_limit_kmh=0.0))
+        notes = [c.note for c in cmds if c.payload.get("op") == "set_strength"]
+        assert notes and "速度" in notes[-1], notes
 
     def test_abs_speed_and_overspeed_stack(self):
-        """两个判据独立，同时命中时强度叠加。"""
-        both = _engine(a_abs_speed=True, a_overspeed=True, damage_weight=0.0,
-                       overspeed_fallback_kmh=90.0)
-        snap = FakeSnapshot(speed_kmh=140.0, speed_limit_kmh=0.0)
-        both.on_snapshot(snap, now=0.0)
-        cmds = both.on_snapshot(snap, now=10.0)
-        perms = [c.payload for c in cmds if c.payload.get("strength_mode") == "permanent"]
-        assert perms and perms[0]["delta_pct"] > 0
+        both = peak_pct(_engine(a_abs_speed=True, a_overspeed=True,
+                                overspeed_fallback_kmh=90.0, damage_weight=0.0),
+                        FakeSnapshot(speed_kmh=140.0, speed_limit_kmh=0.0))
+        only_abs = peak_pct(_engine(a_abs_speed=True, a_overspeed=False,
+                                    damage_weight=0.0),
+                            FakeSnapshot(speed_kmh=140.0, speed_limit_kmh=0.0))
+        assert both > only_abs, "两个判据应叠加"
 
     def test_bad_abs_speed_config_is_normalised(self):
-        """fast <= slow 时要自动修正，避免除零/反向。"""
         s = Settings.from_config({"abs_speed_slow_kmh": 120.0,
                                   "abs_speed_fast_kmh": 100.0})
         assert s.abs_speed_fast_kmh > s.abs_speed_slow_kmh
@@ -510,30 +505,7 @@ class TestStateVsEvent:
         s = Settings.from_config({"abs_speed_min_pct": 40, "abs_speed_max_pct": 10})
         assert s.abs_speed_max_pct >= s.abs_speed_min_pct
 
-    def test_sustained_strength_has_readable_label(self):
-        """持续强度要带上原因，用户才知道为什么在电。"""
-        e = _engine()
-        snap = FakeSnapshot(speed_kmh=95.0, speed_limit_kmh=80.0)
-        e.on_snapshot(snap, now=0.0)
-        cmds = e.on_snapshot(snap, now=10.0)
-        perms = [c for c in cmds if c.payload.get("strength_mode") == "permanent"]
-        assert perms and "超速" in perms[0].payload["label"]
 
-    def test_rollover_shows_as_event_then_state(self):
-        """翻车：那一刻一次电击，之后转为持续强度。"""
-        e = _engine()
-        snap = FakeSnapshot(accel_lat=20.0, wheels_on_ground=0)
-        t0 = e.on_snapshot(snap, now=0.0)
-        assert any(c.payload.get("strength_mode") == "rollback" for c in t0), "翻车瞬间应电一次"
-        t1 = e.on_snapshot(snap, now=5.0)
-        assert any(c.payload.get("strength_mode") == "permanent" for c in t1), "之后应转为持续"
-        t2 = e.on_snapshot(snap, now=10.0)
-        assert not [c for c in t2 if c.payload.get("strength_mode") == "rollback"]
-
-
-# --------------------------------------------------------------------------
-# 每信号独立开关（用户要求：方案合并成一个 Tab，每个遥测都能单独关）
-# --------------------------------------------------------------------------
 class TestPerSignalTogglesA:
     """方案 A 的每个信号都能单独关掉，且不误伤别的信号。"""
 
@@ -566,13 +538,12 @@ class TestPerSignalTogglesA:
     def test_overspeed_off(self):
         fast = FakeSnapshot(speed_kmh=100.0, speed_limit_kmh=80.0)
         # 只关「相对超速」：100 km/h 仍会触发「绝对速度阈值」，所以两者都关
-        on = _engine(a_overspeed=True, a_abs_speed=False)
-        on.on_snapshot(fast, now=1.0)
-        assert on.on_snapshot(fast, now=13.0)
+        on = _engine(a_overspeed=True, a_abs_speed=False, damage_weight=0.0)
+        assert peak_pct(on, fast) > 0
 
         off = _engine(a_overspeed=False, a_abs_speed=False)
         off.on_snapshot(fast, now=1.0)
-        assert off.on_snapshot(fast, now=13.0) == []
+        assert not shocks(off.on_snapshot(fast, now=13.0))
 
     def test_disabling_one_signal_does_not_affect_others(self):
         """关掉碰撞，翻车还得能电。"""
@@ -593,29 +564,19 @@ class TestPerSignalTogglesA:
     def test_master_switch_off_still_allows_baseline_retreat(self):
         """关掉 A 不该影响 D 的安全回收。"""
         e = _engine(a_enabled=False, d_enabled=False)
-        assert e.on_snapshot(FakeSnapshot(ok=False), now=1.0) == []
+        assert not shocks(e.on_snapshot(FakeSnapshot(ok=False), now=1.0)), e.on_snapshot(FakeSnapshot(ok=False), now=1.0)
 
 
 class TestPerSignalTogglesD:
-    """方案 D 的每个信号都能单独关，关掉后该信号不再贡献强度。"""
-
     def _target(self, **flags) -> int:
-        """跑两帧拿 baseline 目标值（用满权重方便比较）。
-
-        关掉绝对速度阈值：这组测试只验证 D 的磨损贡献，
-        120 km/h 的车速会额外触发速度阈值，污染断言。
-        """
         flags.setdefault("a_abs_speed", False)
+        flags.setdefault("a_overspeed", False)
         e = _engine(damage_weight=1.0, **flags)
         snap = FakeSnapshot(wear_engine=1.0, wear_transmission=1.0,
                             wear_chassis=1.0, wear_wheels=1.0,
                             trailer_cargo_damage=1.0, cargo_damage=1.0,
-                            speed_kmh=120.0)
-        e.on_snapshot(snap, now=0.0)
-        for c in e.on_snapshot(snap, now=10.0):
-            if c.payload.get("strength_mode") == "permanent":
-                return c.payload["delta_pct"]
-        return 0
+                            speed_kmh=100.0)
+        return peak_pct(e, snap)
 
     def test_all_on_gives_max(self):
         assert self._target() > 0
@@ -630,26 +591,18 @@ class TestPerSignalTogglesD:
                             d_chassis=False, d_wheels=False, d_cargo=False) == 0
 
     def test_weight_zero_equals_switched_off(self):
-        """权重全调 0 与关开关等价。
-
-        注意 d_cargo 同时管「本车货损」和「挂车货损」两个权重，
-        所以要把两个都调 0 才等价于关掉它。
-        """
         both_zero = self._target(w_cargo=0.0, w_trailer_cargo=0.0)
-        switched_off = self._target(d_cargo=False)
-        assert both_zero == switched_off
+        assert both_zero == self._target(d_cargo=False)
 
     def test_aux_signals_toggle(self):
         def target(**kw):
+            kw.setdefault("a_abs_speed", False)
+            kw.setdefault("a_overspeed", False)
             e = _engine(damage_weight=1.0, **kw)
             snap = FakeSnapshot(brake_temperature=900.0, air_pressure=3.0,
                                 fuel=10.0, fuel_capacity=800.0,
-                                wheels_on_ground=0, speed_kmh=90.0)
-            e.on_snapshot(snap, now=0.0)
-            for c in e.on_snapshot(snap, now=10.0):
-                if c.payload.get("strength_mode") == "permanent":
-                    return c.payload["delta_pct"]
-            return 0
+                                wheels_on_ground=0, speed_kmh=60.0)
+            return peak_pct(e, snap)
 
         full = target()
         assert full > 0
@@ -657,10 +610,9 @@ class TestPerSignalTogglesD:
             assert target(**{flag: False}) < full, flag
 
     def test_master_switch_overrides_all(self):
-        e = _engine(d_enabled=False, damage_weight=1.0)
-        worn = FakeSnapshot(wear_engine=1.0, wear_chassis=1.0)
-        e.on_snapshot(worn, now=0.0)
-        assert e.on_snapshot(worn, now=10.0) == []
+        flags = dict(a_abs_speed=False, a_overspeed=False)
+        e = _engine(d_enabled=False, damage_weight=1.0, **flags)
+        assert peak_pct(e, FakeSnapshot(wear_engine=1.0, wear_chassis=1.0)) == 0
 
 
 class TestMergedSchema:
@@ -704,201 +656,182 @@ class TestMergedSchema:
 # 方案 D
 # --------------------------------------------------------------------------
 class TestSchemeD:
-    def _baseline(self, **kw) -> int:
-        """跑两帧让 baseline 稳定下来，返回目标强度。"""
-        e = _engine(**kw)
-        snap = FakeSnapshot(**{k: v for k, v in kw.items()
-                               if k in {f.name for f in dataclasses.fields(FakeSnapshot)}})
-        e.on_snapshot(snap, now=0.0)          # 首帧只初始化
-        cmds = e.on_snapshot(snap, now=10.0)
-        return e._last_base_sent if not cmds else cmds[0].payload["delta_pct"]
+    def _worn(self, **over):
+        base = dict(wear_engine=0.9, wear_transmission=0.9, wear_chassis=0.9,
+                    wear_wheels=0.9, trailer_cargo_damage=0.9, cargo_damage=0.9,
+                    speed_kmh=100.0, air_pressure=10.0, fuel=500.0, fuel_capacity=800.0)
+        base.update(over)
+        return FakeSnapshot(**base)
 
     def test_wear_raises_baseline(self):
-        e = _engine()
-        worn = FakeSnapshot(wear_engine=0.9, wear_chassis=0.9, wear_wheels=0.9)
-        e.on_snapshot(worn, now=0.0)
-        cmds = e.on_snapshot(worn, now=10.0)
-        assert cmds, "磨损应该抬高持续强度"
-        assert cmds[0].payload["strength_mode"] == "permanent"
+        e = _engine(damage_weight=1.0, a_abs_speed=False, a_overspeed=False)
+        assert peak_pct(e, self._worn()) > 0
 
     def test_more_wear_means_more_strength(self):
-        def level(**wear) -> int:
-            e = _engine()
-            snap = FakeSnapshot(**wear)
-            e.on_snapshot(snap, now=0.0)
-            for c in e.on_snapshot(snap, now=10.0):
-                return c.payload["delta_pct"]
-            return 0
+        def level(**wear):
+            e = _engine(damage_weight=1.0, a_abs_speed=False, a_overspeed=False)
+            snap = FakeSnapshot(**{**dict(speed_kmh=100.0), **wear})
+            return peak_pct(e, snap)
 
-        low = level(wear_engine=0.2)
-        high = level(wear_engine=0.9)
-        assert high > low
+        assert level(wear_engine=0.9) > level(wear_engine=0.2) > 0
 
     def test_perfect_truck_stays_at_zero(self):
-        e = _engine()
-        pristine = FakeSnapshot()
-        e.on_snapshot(pristine, now=0.0)
-        assert e.on_snapshot(pristine, now=10.0) == []
+        e = _engine(a_abs_speed=False, a_overspeed=False, idle_strength=0)
+        assert peak_pct(e, FakeSnapshot(speed_kmh=100.0)) == 0
 
     def test_stationary_attenuates_damage(self):
-        def at_speed(kmh: float) -> int:
-            e = _engine()
-            snap = FakeSnapshot(wear_engine=1.0, speed_kmh=kmh)
-            e.on_snapshot(snap, now=0.0)
-            for c in e.on_snapshot(snap, now=10.0):
-                return c.payload["delta_pct"]
-            return 0
+        def at(speed: float) -> int:
+            e = _engine(damage_weight=1.0, a_abs_speed=False, a_overspeed=False)
+            return peak_pct(e, FakeSnapshot(wear_engine=1.0, speed_kmh=speed))
 
-        assert at_speed(100.0) > at_speed(0.0)
+        assert at(100.0) > at(0.0)
 
     def test_baseline_is_throttled(self):
-        e = _engine()
-        e.on_snapshot(FakeSnapshot(wear_engine=1.0), now=0.0)
-        first = e.on_snapshot(FakeSnapshot(wear_engine=1.0), now=10.0)
-        assert first
-        # 立刻再来一帧，baked-in 节流应挡住
-        assert e.on_snapshot(FakeSnapshot(wear_engine=1.0), now=10.1) == []
+        e = _engine(damage_weight=1.0, a_abs_speed=False, a_overspeed=False,
+                    base_throttle_s=2.0, base_step_min=2)
+        snap = self._worn()
+        first = e.on_snapshot(snap, now=0.0)
+        assert sustain_pct(first) is not None
+        assert sustain_pct(e.on_snapshot(snap, now=0.5)) is None, "节流期内不该重发"
 
     def test_scheme_d_can_be_disabled(self):
-        e = _engine(d_enabled=False)
-        worn = FakeSnapshot(wear_engine=1.0, wear_chassis=1.0)
-        e.on_snapshot(worn, now=0.0)
-        assert e.on_snapshot(worn, now=10.0) == []
+        e = _engine(d_enabled=False, a_abs_speed=False, a_overspeed=False)
+        assert peak_pct(e, self._worn()) == 0
 
     def test_low_air_pressure_adds(self):
         def level(air: float) -> int:
-            e = _engine()
-            snap = FakeSnapshot(wear_engine=0.3, air_pressure=air)
-            e.on_snapshot(snap, now=0.0)
-            for c in e.on_snapshot(snap, now=10.0):
-                return c.payload["delta_pct"]
-            return 0
-
+            e = _engine(damage_weight=1.0, a_abs_speed=False, a_overspeed=False)
+            return peak_pct(e, FakeSnapshot(wear_engine=0.3, air_pressure=air,
+                                            speed_kmh=100.0))
         assert level(3.0) > level(10.0)
 
 
-# --------------------------------------------------------------------------
-# 回收 / 急停
-# --------------------------------------------------------------------------
 class TestRetreat:
+    def _raise(self, e):
+        """把持续强度抬起来（首帧就会发出基线）。"""
+        snap = FakeSnapshot(wear_engine=1.0, wear_chassis=1.0, speed_kmh=100.0)
+        cmds = e.on_snapshot(snap, now=0.0)
+        assert sustain_pct(cmds) is not None, cmds
+        return snap
+
+    def _worn(self):
+        return FakeSnapshot(wear_engine=1.0, wear_chassis=1.0, speed_kmh=100.0,
+                            a_abs_speed=False) if False else \
+            FakeSnapshot(wear_engine=1.0, wear_chassis=1.0, speed_kmh=100.0)
+
     def test_retreat_after_baseline_raised(self):
-        e = _engine()
-        worn = FakeSnapshot(wear_engine=1.0)
-        e.on_snapshot(worn, now=0.0)
-        assert e.on_snapshot(worn, now=10.0)
+        e = _engine(a_abs_speed=False, a_overspeed=False)
+        self._raise(e)
         cmds = e.retreat(now=20.0, reason="test")
-        assert cmds and cmds[0].payload["delta_pct"] == -100
+        assert sustain_pct(cmds) == 0, cmds
 
     def test_retreat_is_idempotent(self):
-        e = _engine()
-        worn = FakeSnapshot(wear_engine=1.0)
-        e.on_snapshot(worn, now=0.0)
-        e.on_snapshot(worn, now=10.0)
+        e = _engine(a_abs_speed=False, a_overspeed=False)
+        self._raise(e)
         assert e.retreat(now=20.0)
         assert e.retreat(now=21.0) == []
 
     def test_retreat_when_never_raised_is_noop(self):
-        e = _engine()
-        assert e.retreat(now=5.0) == []
+        assert _engine().retreat(now=5.0) == []
 
     def test_losing_telemetry_retreats(self):
-        e = _engine()
-        worn = FakeSnapshot(wear_engine=1.0)
-        e.on_snapshot(worn, now=0.0)
-        e.on_snapshot(worn, now=10.0)
+        e = _engine(a_abs_speed=False, a_overspeed=False)
+        self._raise(e)
         cmds = e.on_snapshot(FakeSnapshot(ok=False), now=20.0)
-        assert cmds and cmds[0].payload["delta_pct"] == -100
+        assert sustain_pct(cmds) == 0, cmds
 
     def test_leaving_job_retreats(self):
-        e = _engine()
-        worn = FakeSnapshot(wear_engine=1.0, on_job=True)
-        e.on_snapshot(worn, now=0.0)
-        e.on_snapshot(worn, now=10.0)
-        cmds = e.on_snapshot(FakeSnapshot(wear_engine=1.0, on_job=False), now=20.0)
-        assert cmds and cmds[0].payload["delta_pct"] == -100
+        e = _engine(a_abs_speed=False, a_overspeed=False)
+        self._raise(e)
+        cmds = e.on_snapshot(FakeSnapshot(wear_engine=1.0, wear_chassis=1.0,
+                                          on_job=False, speed_kmh=100.0), now=20.0)
+        assert sustain_pct(cmds) == 0, cmds
 
     def test_force_bypasses_time_throttle(self):
-        e = _engine()
-        worn = FakeSnapshot(wear_engine=1.0)
-        e.on_snapshot(worn, now=0.0)
-        e.on_snapshot(worn, now=10.0)
-        assert e.retreat(now=10.2) == []          # 被 0.5s 节流挡住
-        assert e.retreat(now=10.2, reason="x", force=True)
-
-
-# --------------------------------------------------------------------------
-# 协议合规：payload 只能有 DGHub 允许的键
-# --------------------------------------------------------------------------
-ALLOWED_TRIGGER_KEYS = {
-    "op", "action", "delta_pct", "strength_mode", "duration_s",
-    "preset", "channel", "label", "username",
-}
-ALLOWED_TOP = {"op", "action", "delta_pct", "strength_mode", "duration_s",
-               "preset", "channel", "label"}
+        e = _engine(a_abs_speed=False, a_overspeed=False)
+        self._raise(e)                       # 基线建立在 now=0.0
+        # 软回收：0.5s 节流内被挡
+        assert e.retreat(now=0.2) == []
+        # force 无视节流
+        assert sustain_pct(e.retreat(now=0.2, reason="x", force=True)) is not None
 
 
 class TestProtocolCompliance:
-    def _sample_payloads(self) -> list[dict]:
+    ALLOWED_TOP = {"op", "action", "delta_pct", "strength_mode", "duration_s",
+                   "preset", "channel", "label"}
+    TRIGGER_KEYS = ALLOWED_TOP
+    SET_KEYS = {"op", "channel", "pct"}
+    PULSE_KEYS = {"op", "preset", "channel"}
+
+    def _sample(self):
+        """收集各种场景下的全部 payload。"""
         out = []
         cases = [
             FakeSnapshot(accel_long=20.0),
             FakeSnapshot(accel_lat=20.0, wheels_on_ground=0),
-            FakeSnapshot(speed_kmh=120.0, speed_limit_kmh=80.0),
+            FakeSnapshot(speed_kmh=125.0, speed_limit_kmh=80.0),
             FakeSnapshot(wheels_on_ground=2, speed_kmh=60.0),
+            FakeSnapshot(fined=True, fine_amount=3000),
+            FakeSnapshot(job_cancelled=True),
+            FakeSnapshot(wear_engine=1.0, speed_kmh=120.0),
         ]
         for i, snap in enumerate(cases):
-            e = _engine()
-            out += _payloads(e.on_snapshot(snap, now=10.0 + i * 100))
-            out += _payloads(e.on_snapshot(FakeSnapshot(cargo_damage=0.3), now=10.5 + i * 100))
-        e = _engine()
-        e.on_snapshot(FakeSnapshot(fined=False), now=1.0)
-        out += _payloads(e.on_snapshot(FakeSnapshot(fined=True, fine_amount=3000), now=2.0))
-        out += _payloads(e.on_snapshot(FakeSnapshot(job_cancelled=True), now=5.0))
-        e2 = _engine()
-        worn = FakeSnapshot(wear_engine=1.0)
-        e2.on_snapshot(worn, now=0.0)
-        out += _payloads(e2.on_snapshot(worn, now=10.0))
-        out += _payloads(e2.retreat(now=30.0))
+            e = _engine(preset_impact="心跳", preset_sustained="呼吸")
+            for t in (0.0, 10.0, 20.0):
+                out += [c.payload for c in e.on_snapshot(snap, now=t + i * 100.0)]
         return out
 
     def test_no_extra_keys(self):
-        for p in self._sample_payloads():
-            assert set(p) <= ALLOWED_TOP, p
-            assert p["op"] == "trigger"
+        allowed = {
+            "trigger": self.TRIGGER_KEYS,
+            "set_strength": self.SET_KEYS,
+            "pulse": self.PULSE_KEYS,
+        }
+        for p in self._sample():
+            op = p.get("op")
+            assert op in allowed, p
+            assert set(p) <= allowed[op], p
 
     def test_action_waveform_requires_preset(self):
-        for p in self._sample_payloads():
-            if p["action"] in ("both", "waveform"):
+        for p in self._sample():
+            if p.get("op") == "trigger" and p.get("action") in ("both", "waveform"):
                 assert p.get("preset"), p
 
     def test_ranges_are_valid(self):
-        for p in self._sample_payloads():
-            assert -100 <= p["delta_pct"] <= 100, p
-            assert 0.0 <= p["duration_s"] <= 300.0, p
-            assert p["strength_mode"] in ("rollback", "permanent"), p
+        for p in self._sample():
+            if p.get("op") == "trigger":
+                assert -100 <= p["delta_pct"] <= 100, p
+                assert 0.0 <= p["duration_s"] <= 300.0, p
+                assert p["strength_mode"] in ("rollback", "permanent"), p
+            if p.get("op") == "set_strength":
+                assert 0 <= p["pct"] <= 100, p
             assert p["channel"] in ("a", "b", "both"), p
-            assert isinstance(p["label"], str)
 
     def test_delta_is_int(self):
-        for p in self._sample_payloads():
-            assert isinstance(p["delta_pct"], int), p
+        for p in self._sample():
+            if p.get("op") == "trigger":
+                assert isinstance(p["delta_pct"], int), p
+            if p.get("op") == "set_strength":
+                assert isinstance(p["pct"], int), p
 
     def test_custom_preset_is_used(self):
-        e = _engine(preset_impact="测试波形")
-        p = e.on_snapshot(FakeSnapshot(accel_long=20.0), now=10.0)[0].payload
-        assert p["action"] == "both"
-        assert p["preset"] == "测试波形"
+        e = _engine(preset_impact="测试波形", a_abs_speed=False)
+        # 碰撞事件本身带 preset（action=both）
+        cmds = run_frames(e, FakeSnapshot(accel_long=20.0, wear_engine=1.0),
+                          times=(0.0,))
+        got = [c.payload for c in cmds
+               if c.payload.get("op") == "trigger" and c.payload.get("preset")]
+        assert got and got[0]["preset"] == "测试波形", cmds
 
     def test_channel_respected(self):
         for ch in ("a", "b", "both"):
-            e = _engine(channel=ch)
-            p = e.on_snapshot(FakeSnapshot(accel_long=20.0), now=10.0)[0].payload
-            assert p["channel"] == ch
+            e = _engine(channel=ch, a_abs_speed=False)
+            cmds = run_frames(e, FakeSnapshot(accel_long=20.0),
+                              times=(0.0,))
+            for p in [c.payload for c in cmds]:
+                assert p["channel"] == ch, p
 
 
-# --------------------------------------------------------------------------
-# 热更新
-# --------------------------------------------------------------------------
 class TestHotReload:
     def test_channel_change_takes_effect(self):
         e = _engine(channel="a")
@@ -935,14 +868,14 @@ class TestRobustness:
         class Bare:
             ok = True
 
-        assert e.on_snapshot(Bare(), now=1.0) == []
+        assert not shocks(e.on_snapshot(Bare(), now=1.0)), e.on_snapshot(Bare(), now=1.0)
 
     def test_none_values_treated_as_zero(self):
         e = _engine()
         snap = FakeSnapshot()
         snap.accel_long = None       # type: ignore[assignment]
         snap.speed_kmh = None        # type: ignore[assignment]
-        assert e.on_snapshot(snap, now=1.0) == []
+        assert not shocks(e.on_snapshot(snap, now=1.0)), e.on_snapshot(snap, now=1.0)
 
     def test_describe_never_crashes(self):
         for tone in ("conservative", "always_on"):
